@@ -1,0 +1,11 @@
+{
+  "resolutions": [
+    {
+      "item_id": "item-003",
+      "decision": "PASS",
+      "reviewer": "reviewer@example.com",
+      "comment": "结合原始业务上下文，内容仅表达风险提醒，可以通过。"
+    }
+  ]
+}
+

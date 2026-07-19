@@ -1,0 +1,20 @@
+.DS_Store
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime data may contain sensitive reviewed text.
+data/*.sqlite*
+outputs/*
+!outputs/.gitkeep
+
+# Pulled only for local upstream implementation review.
+.reference/
+

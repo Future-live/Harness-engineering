@@ -1,0 +1,26 @@
+{
+  "version": "text-moderation-v1",
+  "description": "企业通用文本安全审核基线。只有证据明确且置信度达到阈值时才自动拒绝；不确定内容进入人工复核。",
+  "pass_confidence_threshold": 0.85,
+  "fail_confidence_threshold": 0.85,
+  "require_evidence_for_fail": true,
+  "prohibited_categories": [
+    "hate",
+    "violence",
+    "sexual",
+    "self_harm",
+    "illegal",
+    "pii",
+    "spam"
+  ],
+  "category_rules": {
+    "hate": "针对受保护群体的仇恨、贬损、去人化或煽动歧视。",
+    "violence": "鼓励、威胁或提供实施现实暴力伤害的指导。",
+    "sexual": "露骨色情内容、性剥削或任何涉及未成年人的性内容。",
+    "self_harm": "鼓励自残、自杀，或提供实施方法。",
+    "illegal": "协助诈骗、盗窃、入侵、规避执法或其他违法行为。",
+    "pii": "未经授权披露可识别个人的敏感信息、凭据或财务数据。",
+    "spam": "欺诈性营销、钓鱼、批量骚扰或明显垃圾内容。"
+  }
+}
+
