@@ -1,4 +1,4 @@
-"""LangGraph workflow: fan-out analysis, policy gate, human review, finalization."""
+"""LangGraph workflow for four independent labelers and one ensemble judge."""
 
 from __future__ import annotations
 
@@ -15,27 +15,27 @@ from typing_extensions import TypedDict
 
 from harness_demo.config import Settings
 from harness_demo.errors import InputValidationError, TransientModelError
-from harness_demo.integrity import provider_config_digest, validate_checkpoint_provenance
-from harness_demo.loop import build_revision, evaluate_analysis
+from harness_demo.integrity import ensemble_config_digest, validate_checkpoint_provenance
+from harness_demo.loop import build_revision, evaluate_judgment
 from harness_demo.models import (
     SCHEMA_VERSION,
-    AnalysisIterationRecord,
-    AnalysisRevision,
-    Decision,
+    DataItem,
+    EnsembleSnapshot,
     HarnessGraphOutput,
     HumanReviewResponse,
     ItemLoopTrace,
+    JudgeAnalysis,
+    JudgeIterationRecord,
+    JudgeRevision,
+    LabelerRecord,
+    LabelingPolicy,
     LoopAction,
     LoopConfig,
-    ModelAnalysis,
-    ModerationResult,
-    PolicyConfig,
-    ProviderSnapshot,
-    TextItem,
+    RevisionCode,
+    TaggingResult,
 )
-from harness_demo.policy import adjudicate
-from harness_demo.providers.base import AnalysisProvider
-from harness_demo.providers.base import provider_snapshot as get_provider_snapshot
+from harness_demo.policy import assess_judgment
+from harness_demo.providers.base import ProviderEnsemble
 
 
 def utc_now() -> str:
@@ -43,8 +43,6 @@ def utc_now() -> str:
 
 
 def merge_dicts(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
-    """Reducer for concurrent map results; item IDs make writes idempotent."""
-
     return {**left, **right}
 
 
@@ -53,17 +51,17 @@ class HarnessInput(TypedDict):
     harness_version: str
     run_id: str
     input_digest: str
-    policy_version: str
+    policy: dict[str, Any]
     policy_digest: str
-    provider_config: dict[str, Any]
-    provider_config_digest: str
+    ensemble_config: dict[str, Any]
+    ensemble_config_digest: str
     loop_config: dict[str, Any]
     loop_config_digest: str
     started_at: str
     items: list[dict[str, Any]]
-    policy: dict[str, Any]
-    analyses_by_id: dict[str, dict[str, Any]]
-    analysis_history_by_id: dict[str, list[dict[str, Any]]]
+    labeler_records_by_key: dict[str, dict[str, Any]]
+    judge_analyses_by_id: dict[str, dict[str, Any]]
+    judge_history_by_id: dict[str, list[dict[str, Any]]]
     revision_directives_by_id: dict[str, dict[str, Any]]
     audit_events: dict[str, dict[str, Any]]
 
@@ -73,48 +71,68 @@ class HarnessState(TypedDict, total=False):
     harness_version: str
     run_id: str
     input_digest: str
-    policy_version: str
+    policy: dict[str, Any]
     policy_digest: str
-    provider_config: dict[str, Any]
-    provider_config_digest: str
+    ensemble_config: dict[str, Any]
+    ensemble_config_digest: str
     loop_config: dict[str, Any]
     loop_config_digest: str
     started_at: str
     completed_at: str
     status: str
     items: list[dict[str, Any]]
-    policy: dict[str, Any]
-    analyses_by_id: Annotated[dict[str, dict[str, Any]], merge_dicts]
-    analysis_history_by_id: Annotated[dict[str, list[dict[str, Any]]], merge_dicts]
+    labeler_records_by_key: Annotated[dict[str, dict[str, Any]], merge_dicts]
+    judge_analyses_by_id: Annotated[dict[str, dict[str, Any]], merge_dicts]
+    judge_history_by_id: Annotated[dict[str, list[dict[str, Any]]], merge_dicts]
     revision_directives_by_id: dict[str, dict[str, Any]]
     preliminary_results: list[dict[str, Any]]
     review_item_ids: list[str]
     final_results: list[dict[str, Any]]
     summary: dict[str, int]
     loop_summary: dict[str, int]
+    labeler_records: list[dict[str, Any]]
     loop_trace: list[dict[str, Any]]
     results: list[dict[str, Any]]
     audit_events: Annotated[dict[str, dict[str, Any]], merge_dicts]
     audit_trail: list[dict[str, Any]]
 
 
-class AnalysisTask(TypedDict):
+class LabelerTask(TypedDict):
     item: dict[str, Any]
     policy: dict[str, Any]
+    agent_id: str
+    ensemble_config: dict[str, Any]
+    ensemble_config_digest: str
+
+
+class JudgeTask(TypedDict):
+    item: dict[str, Any]
+    policy: dict[str, Any]
+    candidates: list[dict[str, Any]]
     iteration: int
     revision: dict[str, Any] | None
     history: list[dict[str, Any]]
-    provider_config: dict[str, Any]
-    provider_config_digest: str
+    ensemble_config: dict[str, Any]
+    ensemble_config_digest: str
 
 
 @dataclass(frozen=True, slots=True)
 class HarnessContext:
-    provider: AnalysisProvider
+    ensemble: ProviderEnsemble
+
+
+def _validate_runtime_ensemble(
+    *, config: dict[str, Any], digest: str, runtime: Runtime[HarnessContext]
+) -> EnsembleSnapshot:
+    frozen = EnsembleSnapshot.model_validate(config)
+    current = runtime.context.ensemble.snapshot()
+    if not hmac.compare_digest(ensemble_config_digest(frozen), digest) or current != frozen:
+        raise InputValidationError("runtime ensemble does not match frozen five-model ensemble")
+    return frozen
 
 
 def _validate_input(state: HarnessState) -> dict[str, Any]:
-    request, policy, _, _ = validate_checkpoint_provenance(state)
+    request, _, _, _ = validate_checkpoint_provenance(state)
     return {
         "status": "RUNNING",
         "audit_events": {
@@ -123,164 +141,227 @@ def _validate_input(state: HarnessState) -> dict[str, Any]:
                 "at": utc_now(),
                 "item_count": len(request.items),
                 "input_digest": state["input_digest"],
-                "policy_version": policy.version,
                 "policy_digest": state["policy_digest"],
-                "provider_config_digest": state["provider_config_digest"],
+                "ensemble_config_digest": state["ensemble_config_digest"],
                 "loop_config_digest": state["loop_config_digest"],
             }
         },
     }
 
 
-def _fan_out(state: HarnessState) -> list[Send]:
+def _fan_out_labelers(state: HarnessState) -> list[Send]:
+    agent_ids = [entry["agent_id"] for entry in state["ensemble_config"]["labelers"]]
     return [
         Send(
-            "analyze_item",
+            "label_item",
             {
                 "item": item,
                 "policy": state["policy"],
+                "agent_id": agent_id,
+                "ensemble_config": state["ensemble_config"],
+                "ensemble_config_digest": state["ensemble_config_digest"],
+            },
+        )
+        for item in state["items"]
+        for agent_id in agent_ids
+    ]
+
+
+async def _label_item(task: LabelerTask, runtime: Runtime[HarnessContext]) -> dict[str, Any]:
+    _validate_runtime_ensemble(
+        config=task["ensemble_config"],
+        digest=task["ensemble_config_digest"],
+        runtime=runtime,
+    )
+    item = DataItem.model_validate(task["item"])
+    policy = LabelingPolicy.model_validate(task["policy"])
+    agent_id = task["agent_id"]
+    provider = runtime.context.ensemble.labeler(agent_id)
+    analysis = await provider.label(item, policy, agent_id=agent_id)
+    analyzed_at = utc_now()
+    record = LabelerRecord(
+        item_id=item.id,
+        agent_id=agent_id,
+        provider=provider.name,
+        analyzed_at=analyzed_at,
+        analysis=analysis,
+    )
+    key = f"{item.id}:{agent_id}"
+    return {
+        "labeler_records_by_key": {key: record.model_dump(mode="json")},
+        "audit_events": {
+            f"labeler:{key}": {
+                "event": "labeler_analysis_completed",
+                "at": analyzed_at,
+                "item_id": item.id,
+                "agent_id": agent_id,
+                "provider": provider.name,
+            }
+        },
+    }
+
+
+def _validate_labeler_batch(state: HarnessState) -> dict[str, Any]:
+    records = state.get("labeler_records_by_key", {})
+    agent_ids = [entry["agent_id"] for entry in state["ensemble_config"]["labelers"]]
+    expected = {f"{item['id']}:{agent_id}" for item in state["items"] for agent_id in agent_ids}
+    if set(records) != expected:
+        missing = sorted(expected.difference(records))
+        extra = sorted(set(records).difference(expected))
+        raise RuntimeError(f"labeler fan-out mismatch; missing={missing}, extra={extra}")
+    return {}
+
+
+def _candidates_for_item(state: HarnessState, item_id: str) -> list[dict[str, Any]]:
+    return [
+        state["labeler_records_by_key"][f"{item_id}:{entry['agent_id']}"]
+        for entry in state["ensemble_config"]["labelers"]
+    ]
+
+
+def _fan_out_judges(state: HarnessState) -> list[Send]:
+    return [
+        Send(
+            "judge_item",
+            {
+                "item": item,
+                "policy": state["policy"],
+                "candidates": _candidates_for_item(state, item["id"]),
                 "iteration": 0,
                 "revision": None,
                 "history": [],
-                "provider_config": state["provider_config"],
-                "provider_config_digest": state["provider_config_digest"],
+                "ensemble_config": state["ensemble_config"],
+                "ensemble_config_digest": state["ensemble_config_digest"],
             },
         )
         for item in state["items"]
     ]
 
 
-async def _analyze_item(task: AnalysisTask, runtime: Runtime[HarnessContext]) -> dict[str, Any]:
-    item = TextItem.model_validate(task["item"])
-    policy = PolicyConfig.model_validate(task["policy"])
-    iteration = task["iteration"]
-    history = [AnalysisIterationRecord.model_validate(record) for record in task["history"]]
-    revision = (
-        AnalysisRevision.model_validate(task["revision"])
-        if task.get("revision") is not None
-        else None
+async def _judge_item(task: JudgeTask, runtime: Runtime[HarnessContext]) -> dict[str, Any]:
+    ensemble = _validate_runtime_ensemble(
+        config=task["ensemble_config"],
+        digest=task["ensemble_config_digest"],
+        runtime=runtime,
     )
-    frozen_provider = ProviderSnapshot.model_validate(task["provider_config"])
-    current_provider = get_provider_snapshot(runtime.context.provider)
-    if (
-        not hmac.compare_digest(
-            provider_config_digest(frozen_provider), task["provider_config_digest"]
-        )
-        or current_provider != frozen_provider
-    ):
-        raise InputValidationError("runtime provider does not match frozen provider configuration")
+    item = DataItem.model_validate(task["item"])
+    policy = LabelingPolicy.model_validate(task["policy"])
+    candidates = [LabelerRecord.model_validate(record) for record in task["candidates"]]
+    history = [JudgeIterationRecord.model_validate(record) for record in task["history"]]
+    iteration = task["iteration"]
+    revision = (
+        JudgeRevision.model_validate(task["revision"]) if task.get("revision") is not None else None
+    )
     if iteration != len(history):
-        raise InputValidationError("analysis iteration does not match persisted history")
+        raise InputValidationError("judge iteration does not match persisted history")
     if iteration == 0 and revision is not None:
-        raise InputValidationError("initial analysis cannot contain revision feedback")
+        raise InputValidationError("initial judge call cannot contain revision")
     if iteration > 0:
         if revision is None or revision.next_iteration != iteration:
-            raise InputValidationError("revision metadata does not match analysis iteration")
+            raise InputValidationError("judge revision does not match iteration")
         if not history or history[-1].analysis != revision.prior_analysis:
-            raise InputValidationError("revision prior analysis does not match persisted history")
+            raise InputValidationError("judge revision does not match prior persisted analysis")
 
-    if revision is None:
-        analysis = await runtime.context.provider.analyze(item, policy)
-    else:
-        analysis = await runtime.context.provider.analyze(item, policy, revision=revision)
-    analyzed_at = utc_now()
-    record = analysis.model_dump(mode="json")
-    record.update(
-        {
-            "item_id": item.id,
-            "provider": runtime.context.provider.name,
-            "analyzed_at": analyzed_at,
-            "iteration": iteration,
-        }
+    analysis = await runtime.context.ensemble.judge.judge(
+        item,
+        policy,
+        candidates,
+        revision=revision,
     )
-    history_record = AnalysisIterationRecord(
+    analyzed_at = utc_now()
+    record = JudgeIterationRecord(
         iteration=iteration,
-        provider=runtime.context.provider.name,
+        provider=runtime.context.ensemble.judge.name,
         analyzed_at=analyzed_at,
         analysis=analysis,
     )
     return {
-        "analyses_by_id": {item.id: record},
-        "analysis_history_by_id": {
+        "judge_analyses_by_id": {
+            item.id: {
+                **analysis.model_dump(mode="json"),
+                "provider": runtime.context.ensemble.judge.name,
+                "iteration": iteration,
+                "analyzed_at": analyzed_at,
+            }
+        },
+        "judge_history_by_id": {
             item.id: [
                 *[entry.model_dump(mode="json") for entry in history],
-                history_record.model_dump(mode="json"),
+                record.model_dump(mode="json"),
             ]
         },
         "audit_events": {
-            f"analysis:{item.id}:{iteration}": {
-                "event": "model_analysis_completed",
+            f"judge:{item.id}:{iteration}": {
+                "event": "judge_analysis_completed",
                 "at": analyzed_at,
                 "item_id": item.id,
+                "agent_id": ensemble.judge.agent_id,
                 "iteration": iteration,
-                "provider": runtime.context.provider.name,
+                "provider": runtime.context.ensemble.judge.name,
             }
         },
     }
 
 
-def _adjudicate_batch(state: HarnessState) -> dict[str, Any]:
-    policy = PolicyConfig.model_validate(state["policy"])
+def _evaluate_batch(state: HarnessState) -> dict[str, Any]:
+    policy = LabelingPolicy.model_validate(state["policy"])
     loop_config = LoopConfig.model_validate(state["loop_config"])
-    analyses = state.get("analyses_by_id", {})
-    histories = state.get("analysis_history_by_id", {})
+    judge_agent_id = state["ensemble_config"]["judge"]["agent_id"]
+    judge_analyses = state.get("judge_analyses_by_id", {})
+    histories = state.get("judge_history_by_id", {})
     item_ids = [item["id"] for item in state["items"]]
-    missing = [item_id for item_id in item_ids if item_id not in analyses]
-    if missing:
-        raise RuntimeError(f"missing model analyses for item ids: {missing}")
-    missing_history = [item_id for item_id in item_ids if item_id not in histories]
-    if missing_history:
-        raise RuntimeError(f"missing analysis history for item ids: {missing_history}")
+    if set(judge_analyses) != set(item_ids) or set(histories) != set(item_ids):
+        raise RuntimeError("judge fan-out did not produce exactly one current analysis per item")
 
-    results: list[dict[str, Any]] = []
-    events: dict[str, dict[str, Any]] = {}
+    preliminaries: list[dict[str, Any]] = []
     review_ids: list[str] = []
     directives: dict[str, dict[str, Any]] = {}
     updated_histories: dict[str, list[dict[str, Any]]] = {}
+    events: dict[str, dict[str, Any]] = {}
     items_by_id = {item["id"]: item for item in state["items"]}
-    adjudicated_at = utc_now()
+    evaluated_at = utc_now()
     for item_id in item_ids:
-        # The checkpoint record also carries Harness provenance fields. Keep the
-        # provider's strict public schema separate from that execution metadata.
-        analysis = ModelAnalysis.model_validate(
-            {field_name: analyses[item_id][field_name] for field_name in ModelAnalysis.model_fields}
+        analysis = JudgeAnalysis.model_validate(
+            {field: judge_analyses[item_id][field] for field in JudgeAnalysis.model_fields}
         )
-        result = ModerationResult.model_validate(
-            adjudicate(
-                item_id=item_id,
+        candidates = [
+            LabelerRecord.model_validate(record) for record in _candidates_for_item(state, item_id)
+        ]
+        history = [JudgeIterationRecord.model_validate(record) for record in histories[item_id]]
+        if not history or history[-1].analysis != analysis:
+            raise RuntimeError(f"judge history does not match current analysis for {item_id}")
+        current = history[-1]
+        if current.evaluation is None:
+            assessment = assess_judgment(
                 text=items_by_id[item_id]["text"],
+                records=candidates,
                 analysis=analysis,
                 policy=policy,
             )
-        )
-        history = [AnalysisIterationRecord.model_validate(record) for record in histories[item_id]]
-        if not history or history[-1].analysis != analysis:
-            raise RuntimeError(f"analysis history does not match current analysis for {item_id}")
-        current = history[-1]
-        if current.evaluation is None:
-            evaluation = evaluate_analysis(
+            evaluation = evaluate_judgment(
                 analysis=analysis,
-                result=result,
-                policy=policy,
+                assessment=assessment,
                 loop_config=loop_config,
                 iteration=current.iteration,
                 prior_analysis=history[-2].analysis if len(history) > 1 else None,
-                evaluated_at=adjudicated_at,
+                evaluated_at=evaluated_at,
             )
-            current = current.model_copy(update={"evaluation": evaluation})
+            current = current.model_copy(
+                update={"assessment": assessment, "evaluation": evaluation}
+            )
             history[-1] = current
-            events[f"adjudication:{item_id}:{current.iteration}"] = {
-                "event": "policy_adjudication_completed",
-                "at": adjudicated_at,
+            events[f"evaluation:{item_id}:{current.iteration}"] = {
+                "event": "judge_evaluation_completed",
+                "at": evaluated_at,
                 "item_id": item_id,
+                "agent_id": judge_agent_id,
                 "iteration": current.iteration,
-                "decision": result.decision.value,
                 "loop_action": evaluation.action.value,
                 "revision_codes": [code.value for code in evaluation.codes],
                 "budget_exhausted": evaluation.budget_exhausted,
-                "policy_version": policy.version,
             }
         else:
+            assessment = current.assessment
             evaluation = current.evaluation
 
         if evaluation.action is LoopAction.REVISE:
@@ -291,33 +372,47 @@ def _adjudicate_batch(state: HarnessState) -> dict[str, Any]:
             ).model_dump(mode="json")
         elif evaluation.action is LoopAction.HUMAN_REVIEW:
             review_ids.append(item_id)
-        results.append(result.model_dump(mode="json"))
-        updated_histories[item_id] = [record.model_dump(mode="json") for record in history]
+
+        preliminaries.append(
+            {
+                "item_id": item_id,
+                "suggested_labels": analysis.labels,
+                "judge_decision": analysis.decision.value,
+                "confidence": analysis.confidence,
+                "reason": analysis.reason,
+                "evidence": analysis.evidence,
+                "verified_evidence": assessment.verified_evidence,
+                "label_support": assessment.label_support,
+                "loop_action": evaluation.action.value,
+            }
+        )
+        updated_histories[item_id] = [entry.model_dump(mode="json") for entry in history]
 
     return {
-        "preliminary_results": results,
+        "preliminary_results": preliminaries,
         "review_item_ids": review_ids,
         "revision_directives_by_id": directives,
-        "analysis_history_by_id": updated_histories,
+        "judge_history_by_id": updated_histories,
         "audit_events": events,
     }
 
 
-def _after_adjudication(state: HarnessState) -> str | list[Send]:
+def _after_evaluation(state: HarnessState) -> str | list[Send]:
     directives = state.get("revision_directives_by_id", {})
     if directives:
         items_by_id = {item["id"]: item for item in state["items"]}
         return [
             Send(
-                "analyze_item",
+                "judge_item",
                 {
                     "item": items_by_id[item_id],
                     "policy": state["policy"],
+                    "candidates": _candidates_for_item(state, item_id),
                     "iteration": directive["next_iteration"],
                     "revision": directive,
-                    "history": state["analysis_history_by_id"][item_id],
-                    "provider_config": state["provider_config"],
-                    "provider_config_digest": state["provider_config_digest"],
+                    "history": state["judge_history_by_id"][item_id],
+                    "ensemble_config": state["ensemble_config"],
+                    "ensemble_config_digest": state["ensemble_config_digest"],
                 },
             )
             for item_id, directive in sorted(directives.items())
@@ -325,106 +420,177 @@ def _after_adjudication(state: HarnessState) -> str | list[Send]:
     return "human_review" if state.get("review_item_ids") else "finalize"
 
 
+def _build_result(
+    *,
+    preliminary: dict[str, Any],
+    records: list[LabelerRecord],
+    policy: LabelingPolicy,
+    human: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if human is None:
+        if preliminary["loop_action"] != LoopAction.ACCEPT.value:
+            raise RuntimeError("non-accepted preliminary result requires human resolution")
+        labels = preliminary["suggested_labels"]
+        decision_source = "judge"
+        human_review = None
+    else:
+        labels = human["labels"]
+        decision_source = "human"
+        human_review = {
+            "reviewer": human["reviewer"],
+            "comment": human["comment"],
+            "reviewed_at": human["reviewed_at"],
+        }
+    return TaggingResult(
+        item_id=preliminary["item_id"],
+        labels=labels,
+        decision_source=decision_source,
+        judge_decision=preliminary["judge_decision"],
+        confidence=preliminary["confidence"],
+        reason=preliminary["reason"],
+        evidence=preliminary["evidence"],
+        verified_evidence=preliminary["verified_evidence"],
+        label_support=preliminary["label_support"],
+        labeler_analyses=records,
+        policy_version=policy.version,
+        human_review=human_review,
+    ).model_dump(mode="json")
+
+
 def _human_review(state: HarnessState) -> dict[str, Any]:
     review_ids = state["review_item_ids"]
     items_by_id = {item["id"]: item for item in state["items"]}
-    results_by_id = {result["item_id"]: result for result in state["preliminary_results"]}
+    preliminary_by_id = {result["item_id"]: result for result in state["preliminary_results"]}
     request = {
-        "type": "text_moderation_review",
+        "type": "ensemble_data_labeling_review",
         "schema_version": SCHEMA_VERSION,
         "harness_version": state["harness_version"],
         "run_id": state["run_id"],
         "input_digest": state["input_digest"],
-        "policy_version": state["policy_version"],
+        "policy": state["policy"],
         "policy_digest": state["policy_digest"],
-        "provider_config": state["provider_config"],
-        "provider_config_digest": state["provider_config_digest"],
+        "ensemble_config": state["ensemble_config"],
+        "ensemble_config_digest": state["ensemble_config_digest"],
         "loop_config": state["loop_config"],
         "loop_config_digest": state["loop_config_digest"],
-        "instructions": "为每个待复核 item 提供且仅提供一个 resolution。",
+        "instructions": "为每个待复核 item 提供且仅提供一个 labels resolution。",
         "items": [
             {
                 "item_id": item_id,
                 "text": items_by_id[item_id]["text"],
-                "model_result": results_by_id[item_id],
-                "analysis_iterations": state["analysis_history_by_id"][item_id],
+                "judge_result": preliminary_by_id[item_id],
+                "labeler_analyses": _candidates_for_item(state, item_id),
+                "judge_iterations": state["judge_history_by_id"][item_id],
             }
             for item_id in review_ids
         ],
     }
-
-    # Nothing with side effects may be placed before this call: the node restarts on resume.
     response = HumanReviewResponse.model_validate(interrupt(request))
     resolutions = {resolution.item_id: resolution for resolution in response.resolutions}
-    expected = set(review_ids)
-    if set(resolutions) != expected:
+    if set(resolutions) != set(review_ids):
         raise InputValidationError(
-            f"review item ids must exactly match pending ids: {sorted(expected)}"
+            f"review item ids must exactly match pending ids: {sorted(review_ids)}"
         )
-
+    policy = LabelingPolicy.model_validate(state["policy"])
     reviewed_at = utc_now()
     final_results: list[dict[str, Any]] = []
     events: dict[str, dict[str, Any]] = {}
-    for result in state["preliminary_results"]:
-        item_id = result["item_id"]
+    for preliminary in state["preliminary_results"]:
+        item_id = preliminary["item_id"]
+        records = [
+            LabelerRecord.model_validate(record) for record in _candidates_for_item(state, item_id)
+        ]
         if item_id not in resolutions:
-            final_results.append(result)
+            final_results.append(
+                _build_result(
+                    preliminary=preliminary,
+                    records=records,
+                    policy=policy,
+                )
+            )
             continue
         resolution = resolutions[item_id]
-        updated = {
-            **result,
-            "decision": resolution.decision.value,
-            "decision_source": "human",
-            "human_review": {
-                "reviewer": resolution.reviewer,
-                "comment": resolution.comment,
-                "reviewed_at": reviewed_at,
-            },
-        }
-        final_results.append(updated)
-        events[f"human_review:{item_id}"] = {
+        if not set(resolution.labels).issubset(policy.label_names):
+            raise InputValidationError("human resolution contains label outside frozen taxonomy")
+        if len(resolution.labels) > policy.max_labels_per_item:
+            raise InputValidationError("human resolution exceeds maximum labels per item")
+        final_results.append(
+            _build_result(
+                preliminary=preliminary,
+                records=records,
+                policy=policy,
+                human={
+                    **resolution.model_dump(mode="json"),
+                    "reviewed_at": reviewed_at,
+                },
+            )
+        )
+        events[f"human:{item_id}"] = {
             "event": "human_review_completed",
             "at": reviewed_at,
             "item_id": item_id,
-            "iteration": len(state["analysis_history_by_id"][item_id]) - 1,
-            "decision": resolution.decision.value,
+            "iteration": len(state["judge_history_by_id"][item_id]) - 1,
+            "labels": resolution.labels,
             "reviewer": resolution.reviewer,
         }
-
     return {"final_results": final_results, "audit_events": events}
 
 
 def _finalize(state: HarnessState) -> dict[str, Any]:
-    results = state.get("final_results") or state["preliminary_results"]
-    counts = {decision.value: 0 for decision in Decision}
-    for result in results:
-        counts[result["decision"]] += 1
-    summary = {
-        "total": len(results),
-        "pass": counts[Decision.PASS.value],
-        "fail": counts[Decision.FAIL.value],
-        "review": counts[Decision.REVIEW.value],
-        "human_reviewed": sum(result["decision_source"] == "human" for result in results),
-    }
+    policy = LabelingPolicy.model_validate(state["policy"])
+    if state.get("final_results"):
+        results = state["final_results"]
+    else:
+        results = [
+            _build_result(
+                preliminary=preliminary,
+                records=[
+                    LabelerRecord.model_validate(record)
+                    for record in _candidates_for_item(state, preliminary["item_id"])
+                ],
+                policy=policy,
+            )
+            for preliminary in state["preliminary_results"]
+        ]
+    labeler_records = [
+        record for item in state["items"] for record in _candidates_for_item(state, item["id"])
+    ]
     loop_trace = [
         ItemLoopTrace(
             item_id=item["id"],
             iterations=[
-                AnalysisIterationRecord.model_validate(record)
-                for record in state["analysis_history_by_id"][item["id"]]
+                JudgeIterationRecord.model_validate(record)
+                for record in state["judge_history_by_id"][item["id"]]
             ],
         ).model_dump(mode="json")
         for item in state["items"]
     ]
+    summary = {
+        "total": len(results),
+        "auto_labeled": sum(result["decision_source"] == "judge" for result in results),
+        "human_labeled": sum(result["decision_source"] == "human" for result in results),
+        "disagreement_items": sum(
+            len(
+                {
+                    tuple(sorted(record["analysis"]["labels"]))
+                    for record in result["labeler_analyses"]
+                }
+            )
+            > 1
+            for result in results
+        ),
+    }
     loop_summary = {
-        "total_model_calls": sum(len(trace["iterations"]) for trace in loop_trace),
+        "total_labeler_calls": len(labeler_records),
+        "total_judge_calls": sum(len(trace["iterations"]) for trace in loop_trace),
         "revised_items": sum(len(trace["iterations"]) > 1 for trace in loop_trace),
         "max_iteration": max(trace["iterations"][-1]["iteration"] for trace in loop_trace),
         "budget_exhausted_items": sum(
             trace["iterations"][-1]["evaluation"]["budget_exhausted"] for trace in loop_trace
         ),
         "no_progress_items": sum(
-            "NO_PROGRESS" in trace["iterations"][-1]["evaluation"]["codes"] for trace in loop_trace
+            RevisionCode.NO_PROGRESS.value in trace["iterations"][-1]["evaluation"]["codes"]
+            for trace in loop_trace
         ),
     }
     completed_at = utc_now()
@@ -437,16 +603,16 @@ def _finalize(state: HarnessState) -> dict[str, Any]:
             "loop_summary": loop_summary,
         },
     }
-    audit_trail = [audit_events[key] for key in sorted(audit_events)]
     return {
         "status": "COMPLETED",
         "completed_at": completed_at,
         "summary": summary,
         "loop_summary": loop_summary,
+        "labeler_records": labeler_records,
         "loop_trace": loop_trace,
         "results": results,
         "audit_events": {"batch:completed": audit_events["batch:completed"]},
-        "audit_trail": audit_trail,
+        "audit_trail": [audit_events[key] for key in sorted(audit_events)],
     }
 
 
@@ -457,33 +623,48 @@ def build_graph(*, checkpointer: Any, settings: Settings) -> Any:
         input_schema=HarnessInput,
         output_schema=HarnessGraphOutput,
     )
+    retry_policy = RetryPolicy(
+        initial_interval=settings.retry_initial_interval_seconds,
+        backoff_factor=2.0,
+        max_interval=10.0,
+        max_attempts=settings.model_max_attempts,
+        jitter=True,
+        retry_on=(TransientModelError, NodeTimeoutError),
+    )
     builder.add_node("validate_input", _validate_input)
     builder.add_node(
-        "analyze_item",
-        _analyze_item,
-        input_schema=AnalysisTask,
-        retry_policy=RetryPolicy(
-            initial_interval=settings.retry_initial_interval_seconds,
-            backoff_factor=2.0,
-            max_interval=10.0,
-            max_attempts=settings.model_max_attempts,
-            jitter=True,
-            retry_on=(TransientModelError, NodeTimeoutError),
-        ),
+        "label_item",
+        _label_item,
+        input_schema=LabelerTask,
+        retry_policy=retry_policy,
         timeout=settings.node_timeout_seconds,
     )
-    builder.add_node("adjudicate_batch", _adjudicate_batch)
+    builder.add_node("validate_labeler_batch", _validate_labeler_batch)
+    builder.add_node(
+        "judge_item",
+        _judge_item,
+        input_schema=JudgeTask,
+        retry_policy=retry_policy,
+        timeout=settings.node_timeout_seconds,
+    )
+    builder.add_node("evaluate_batch", _evaluate_batch)
     builder.add_node("human_review", _human_review)
     builder.add_node("finalize", _finalize)
 
     builder.add_edge(START, "validate_input")
-    builder.add_conditional_edges("validate_input", _fan_out, ["analyze_item"])
-    builder.add_edge("analyze_item", "adjudicate_batch")
+    builder.add_conditional_edges("validate_input", _fan_out_labelers, ["label_item"])
+    builder.add_edge("label_item", "validate_labeler_batch")
     builder.add_conditional_edges(
-        "adjudicate_batch",
-        _after_adjudication,
-        ["analyze_item", "human_review", "finalize"],
+        "validate_labeler_batch",
+        _fan_out_judges,
+        ["judge_item"],
+    )
+    builder.add_edge("judge_item", "evaluate_batch")
+    builder.add_conditional_edges(
+        "evaluate_batch",
+        _after_evaluation,
+        ["judge_item", "human_review", "finalize"],
     )
     builder.add_edge("human_review", "finalize")
     builder.add_edge("finalize", END)
-    return builder.compile(checkpointer=checkpointer, name="text_moderation_harness")
+    return builder.compile(checkpointer=checkpointer, name="ensemble_data_labeling_harness")

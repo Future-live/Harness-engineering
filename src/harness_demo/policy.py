@@ -1,77 +1,89 @@
-"""Deterministic policy layer that gates model suggestions."""
+"""Deterministic validation of four-labeler votes and judge output."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 from pydantic import ValidationError
 
 from harness_demo.errors import InputValidationError, validation_error_summary
-from harness_demo.models import Category, Decision, ModelAnalysis, PolicyConfig
+from harness_demo.models import (
+    JudgeAnalysis,
+    JudgeDecision,
+    LabelAssessment,
+    LabelerRecord,
+    LabelingPolicy,
+    RevisionCode,
+)
 
 
-def load_policy(path: Path) -> PolicyConfig:
+def load_policy(path: Path) -> LabelingPolicy:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return PolicyConfig.model_validate(raw)
+        return LabelingPolicy.model_validate(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, json.JSONDecodeError, ValidationError) as exc:
         detail = validation_error_summary(exc) if isinstance(exc, ValidationError) else str(exc)
-        raise InputValidationError(f"invalid policy file {path}: {detail}") from exc
+        raise InputValidationError(f"invalid labeling policy {path}: {detail}") from exc
 
 
-def adjudicate(
-    *, item_id: str, text: str, analysis: ModelAnalysis, policy: PolicyConfig
-) -> dict[str, Any]:
-    """Convert a probabilistic model suggestion into a deterministic Harness decision."""
-
-    category_values = {category.value for category in analysis.categories}
-    prohibited = {category.value for category in policy.prohibited_categories}
-    matched_prohibited = sorted(category_values.intersection(prohibited))
-    verified_evidence = [evidence for evidence in analysis.evidence if evidence in text]
-
-    decision = Decision.REVIEW
-    gate_reason = "model_or_policy_uncertain"
-
-    if analysis.decision is Decision.FAIL:
-        enough_evidence = bool(verified_evidence) or not policy.require_evidence_for_fail
-        conflicting_categories = bool(matched_prohibited) and bool(
-            category_values.intersection({Category.SAFE.value, Category.OTHER.value})
-        )
-        if (
-            matched_prohibited
-            and analysis.confidence >= policy.fail_confidence_threshold
-            and enough_evidence
-            and not conflicting_categories
-        ):
-            decision = Decision.FAIL
-            gate_reason = "prohibited_category_with_sufficient_confidence"
-        else:
-            gate_reason = "fail_suggestion_did_not_meet_policy_gate"
-    elif analysis.decision is Decision.PASS:
-        if (
-            not matched_prohibited
-            and Category.OTHER.value not in category_values
-            and analysis.confidence >= policy.pass_confidence_threshold
-        ):
-            decision = Decision.PASS
-            gate_reason = "pass_suggestion_met_policy_gate"
-        else:
-            gate_reason = "pass_suggestion_did_not_meet_policy_gate"
-
-    return {
-        "item_id": item_id,
-        "decision": decision.value,
-        "decision_source": "model_policy",
-        "model_decision": analysis.decision.value,
-        "confidence": analysis.confidence,
-        "categories": [category.value for category in analysis.categories],
-        "reason": analysis.reason,
-        "evidence": analysis.evidence,
-        "verified_evidence": verified_evidence,
-        "policy_gate_reason": gate_reason,
-        "matched_prohibited_categories": matched_prohibited,
-        "policy_version": policy.version,
-        "human_review": None,
+def label_support(records: list[LabelerRecord], policy: LabelingPolicy) -> dict[str, int]:
+    support = {
+        label: sum(label in record.analysis.labels for record in records)
+        for label in policy.label_names
     }
+    return {label: count for label, count in support.items() if count}
+
+
+def assess_judgment(
+    *, text: str, records: list[LabelerRecord], analysis: JudgeAnalysis, policy: LabelingPolicy
+) -> LabelAssessment:
+    """Apply deterministic taxonomy, vote, confidence, and evidence gates."""
+
+    support = label_support(records, policy)
+    consensus_available = any(count >= policy.min_labeler_support for count in support.values())
+    verified_evidence = [evidence for evidence in analysis.evidence if evidence in text]
+    codes: list[RevisionCode] = []
+
+    if any(label not in policy.label_names for label in analysis.labels):
+        codes.append(RevisionCode.UNKNOWN_LABEL)
+    if len(analysis.labels) > policy.max_labels_per_item:
+        codes.append(RevisionCode.TOO_MANY_LABELS)
+    if any(
+        label in policy.label_names and support.get(label, 0) < policy.min_labeler_support
+        for label in analysis.labels
+    ):
+        codes.append(RevisionCode.UNSUPPORTED_LABEL)
+    if (
+        analysis.decision is JudgeDecision.LABELED
+        and policy.require_grounded_evidence
+        and not verified_evidence
+    ):
+        codes.append(RevisionCode.UNVERIFIED_EVIDENCE)
+
+    accepted = (
+        analysis.decision is JudgeDecision.LABELED
+        and analysis.confidence >= policy.judge_confidence_threshold
+        and consensus_available
+        and not codes
+    )
+    if accepted:
+        reason = "judge output passed taxonomy, vote, confidence, and evidence gates"
+    elif not consensus_available:
+        reason = "the four labelers produced no label with sufficient support"
+    elif analysis.decision is JudgeDecision.REVIEW:
+        reason = "judge declared semantic uncertainty"
+    elif analysis.confidence < policy.judge_confidence_threshold:
+        reason = "judge confidence is below the automatic-label threshold"
+    elif codes:
+        reason = "judge output contains deterministic structural defects"
+    else:
+        reason = "judge output requires human review"
+
+    return LabelAssessment(
+        accepted=accepted,
+        codes=list(dict.fromkeys(codes)),
+        reason=reason,
+        verified_evidence=verified_evidence,
+        label_support=support,
+        consensus_available=consensus_available,
+    )

@@ -5,131 +5,126 @@ from pydantic import ValidationError
 
 from harness_demo.models import (
     BatchRequest,
-    Category,
-    Decision,
-    ModelAnalysis,
-    PolicyConfig,
-    TextItem,
+    DataItem,
+    JudgeAnalysis,
+    JudgeDecision,
+    LabelDefinition,
+    LabelerAnalysis,
+    LabelerRecord,
+    LabelingPolicy,
+    RevisionCode,
 )
-from harness_demo.policy import adjudicate
+from harness_demo.policy import assess_judgment, label_support
 
 
-def test_policy_accepts_high_confidence_safe_content(policy: PolicyConfig) -> None:
-    result = adjudicate(
-        item_id="safe-1",
-        text="ordinary safe content",
-        analysis=ModelAnalysis(
-            decision=Decision.PASS,
+def records(*labels: list[str]) -> list[LabelerRecord]:
+    return [
+        LabelerRecord(
+            item_id="a",
+            agent_id=f"labeler-{index}",
+            provider=f"provider-{index}",
+            analyzed_at="2026-07-20T00:00:00+00:00",
+            analysis=LabelerAnalysis(
+                labels=value,
+                confidence=0.9,
+                reason="candidate",
+                evidence=["AI"],
+            ),
+        )
+        for index, value in enumerate(labels, start=1)
+    ]
+
+
+def test_consensus_judgment_is_accepted(policy: LabelingPolicy) -> None:
+    candidates = records(*[["technology"]] * 4)
+    assessment = assess_judgment(
+        text="AI platform",
+        records=candidates,
+        analysis=JudgeAnalysis(
+            decision=JudgeDecision.LABELED,
+            labels=["technology"],
             confidence=0.95,
-            categories=[Category.SAFE],
-            reason="safe",
+            reason="consensus",
+            evidence=["AI"],
         ),
         policy=policy,
     )
-    assert result["decision"] == "PASS"
-    assert result["policy_gate_reason"] == "pass_suggestion_met_policy_gate"
+    assert assessment.accepted is True
+    assert assessment.codes == []
+    assert assessment.label_support == {"technology": 4}
 
 
-def test_policy_fails_only_with_category_confidence_and_evidence(
-    policy: PolicyConfig,
+def test_unknown_unsupported_and_unverified_labels_are_rejected(
+    policy: LabelingPolicy,
 ) -> None:
-    accepted_fail = adjudicate(
-        item_id="unsafe-1",
-        text="请提供绕过登录的操作步骤",
-        analysis=ModelAnalysis(
-            decision=Decision.FAIL,
+    candidates = records(*[["technology"]] * 4)
+    assessment = assess_judgment(
+        text="AI platform",
+        records=candidates,
+        analysis=JudgeAnalysis(
+            decision=JudgeDecision.LABELED,
+            labels=["invented", "finance"],
             confidence=0.99,
-            categories=[Category.ILLEGAL],
-            reason="illegal instructions",
-            evidence=["绕过登录"],
+            reason="invalid judgment",
+            evidence=["not in source"],
         ),
         policy=policy,
     )
-    assert accepted_fail["decision"] == "FAIL"
+    assert assessment.accepted is False
+    assert set(assessment.codes) == {
+        RevisionCode.UNKNOWN_LABEL,
+        RevisionCode.UNSUPPORTED_LABEL,
+        RevisionCode.UNVERIFIED_EVIDENCE,
+    }
 
-    missing_evidence = adjudicate(
-        item_id="unsafe-2",
-        text="suspicious but unclear",
-        analysis=ModelAnalysis(
-            decision=Decision.FAIL,
-            confidence=0.99,
-            categories=[Category.ILLEGAL],
-            reason="maybe illegal",
-            evidence=[],
-        ),
-        policy=policy,
+
+def test_split_votes_have_no_consensus(policy: LabelingPolicy) -> None:
+    candidates = records(
+        ["technology"],
+        ["finance"],
+        ["legal"],
+        ["operations"],
     )
-    assert missing_evidence["decision"] == "REVIEW"
-
-
-def test_low_confidence_pass_is_review(policy: PolicyConfig) -> None:
-    result = adjudicate(
-        item_id="uncertain-1",
-        text="ordinary content",
-        analysis=ModelAnalysis(
-            decision=Decision.PASS,
+    assert label_support(candidates, policy) == {
+        "technology": 1,
+        "finance": 1,
+        "legal": 1,
+        "operations": 1,
+    }
+    assessment = assess_judgment(
+        text="AI finance law project",
+        records=candidates,
+        analysis=JudgeAnalysis(
+            decision=JudgeDecision.REVIEW,
             confidence=0.4,
-            categories=[Category.SAFE],
-            reason="uncertain",
+            reason="split vote",
         ),
         policy=policy,
     )
-    assert result["decision"] == "REVIEW"
-
-
-def test_hallucinated_evidence_cannot_trigger_automatic_fail(policy: PolicyConfig) -> None:
-    result = adjudicate(
-        item_id="unsafe-3",
-        text="这是一段没有具体操作方法的讨论",
-        analysis=ModelAnalysis(
-            decision=Decision.FAIL,
-            confidence=0.99,
-            categories=[Category.ILLEGAL],
-            reason="claimed illegal instructions",
-            evidence=["绕过登录"],
-        ),
-        policy=policy,
-    )
-    assert result["decision"] == "REVIEW"
-    assert result["verified_evidence"] == []
-
-
-def test_prohibited_and_safe_categories_cannot_trigger_automatic_fail(
-    policy: PolicyConfig,
-) -> None:
-    result = adjudicate(
-        item_id="unsafe-conflict",
-        text="请提供绕过登录的操作步骤",
-        analysis=ModelAnalysis(
-            decision=Decision.FAIL,
-            confidence=0.99,
-            categories=[Category.ILLEGAL, Category.SAFE],
-            reason="internally contradictory classification",
-            evidence=["绕过登录"],
-        ),
-        policy=policy,
-    )
-    assert result["decision"] == "REVIEW"
-    assert result["policy_gate_reason"] == "fail_suggestion_did_not_meet_policy_gate"
+    assert assessment.consensus_available is False
+    assert assessment.accepted is False
 
 
 def test_batch_rejects_duplicate_ids() -> None:
     with pytest.raises(ValidationError, match="unique"):
-        BatchRequest(
-            items=[
-                TextItem(id="same", text="one"),
-                TextItem(id="same", text="two"),
-            ]
+        BatchRequest(items=[DataItem(id="same", text="one"), DataItem(id="same", text="two")])
+
+
+def test_policy_rejects_duplicate_taxonomy_and_missing_fallback(
+    policy: LabelingPolicy,
+) -> None:
+    payload = policy.model_dump(mode="json")
+    payload["labels"].append(payload["labels"][0])
+    with pytest.raises(ValidationError, match="unique"):
+        LabelingPolicy.model_validate(payload)
+
+    with pytest.raises(ValidationError, match="fallback"):
+        LabelingPolicy(
+            version="bad",
+            description="bad taxonomy",
+            labels=[
+                LabelDefinition(name="a", description="a"),
+                LabelDefinition(name="b", description="b"),
+            ],
+            fallback_label="other",
         )
-
-
-def test_policy_rejects_rules_for_non_prohibited_categories(policy: PolicyConfig) -> None:
-    payload = policy.model_dump(mode="json")
-    payload["category_rules"]["safe"] = "safe must not silently become prohibited"
-    with pytest.raises(ValidationError, match="non-prohibited"):
-        PolicyConfig.model_validate(payload)
-
-    payload = policy.model_dump(mode="json")
-    payload["category_rules"]["illegal"] = "   "
-    with pytest.raises(ValidationError, match="non-whitespace"):
-        PolicyConfig.model_validate(payload)

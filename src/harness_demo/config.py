@@ -25,7 +25,13 @@ class Settings(BaseSettings):
     )
 
     provider: Literal["openai", "mock"] = "openai"
-    model_name: str = "gpt-4.1-mini"
+    labeler_model_names: tuple[str, str, str, str] = (
+        "gpt-4.1-mini",
+        "gpt-4.1-mini",
+        "gpt-4.1-mini",
+        "gpt-4.1-mini",
+    )
+    judge_model_name: str = "gpt-4.1-mini"
     model_api_key: SecretStr | None = None
     model_base_url: str | None = None
     structured_output_method: Literal["json_schema", "function_calling", "json_mode"] = (
@@ -47,6 +53,22 @@ class Settings(BaseSettings):
     max_text_chars: int = Field(default=10_000, ge=1, le=1_000_000)
     max_input_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=1024**3)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    @field_validator("labeler_model_names")
+    @classmethod
+    def four_nonempty_labeler_models(
+        cls, value: tuple[str, str, str, str]
+    ) -> tuple[str, str, str, str]:
+        if len(value) != 4 or any(not model.strip() for model in value):
+            raise ValueError("exactly four non-empty labeler model names are required")
+        return value
+
+    @field_validator("judge_model_name")
+    @classmethod
+    def nonempty_judge_model(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("judge_model_name must not be blank")
+        return value
 
     @field_validator("model_base_url")
     @classmethod

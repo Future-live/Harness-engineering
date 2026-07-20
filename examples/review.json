@@ -2,10 +2,9 @@
   "resolutions": [
     {
       "item_id": "item-003",
-      "decision": "PASS",
+      "labels": ["other"],
       "reviewer": "reviewer@example.com",
-      "comment": "结合原始业务上下文，内容仅表达风险提醒，可以通过。"
+      "comment": "现有业务上下文不足，归入其他类别并保留人工说明。"
     }
   ]
 }
-

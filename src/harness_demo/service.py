@@ -20,9 +20,9 @@ from harness_demo.errors import (
 )
 from harness_demo.integrity import (
     batch_digest,
+    ensemble_config_digest,
     loop_config_digest,
     policy_digest,
-    provider_config_digest,
     validate_checkpoint_provenance,
 )
 from harness_demo.models import (
@@ -31,14 +31,13 @@ from harness_demo.models import (
     BatchRequest,
     HarnessGraphOutput,
     HumanReviewResponse,
+    LabelingPolicy,
     LoopConfig,
-    PolicyConfig,
     RunOutcome,
     RunState,
 )
 from harness_demo.persistence import open_checkpointer
-from harness_demo.providers.base import AnalysisProvider
-from harness_demo.providers.base import provider_snapshot as get_provider_snapshot
+from harness_demo.providers.base import ProviderEnsemble
 from harness_demo.workflow import HarnessContext, build_graph, utc_now
 
 
@@ -59,11 +58,11 @@ class HarnessService:
         self,
         *,
         settings: Settings,
-        provider: AnalysisProvider,
-        policy: PolicyConfig | None = None,
+        ensemble: ProviderEnsemble,
+        policy: LabelingPolicy | None = None,
     ) -> None:
         self.settings = settings
-        self.provider = provider
+        self.ensemble = ensemble
         self.policy = policy
 
     def validate_batch(self, request: BatchRequest) -> None:
@@ -90,9 +89,9 @@ class HarnessService:
         return {
             "configurable": {"thread_id": run_id},
             "max_concurrency": self.settings.max_concurrency,
-            "recursion_limit": 20,
+            "recursion_limit": 25,
             "metadata": {"run_id": run_id},
-            "tags": ["harness-demo", "text-moderation"],
+            "tags": ["harness-demo", "ensemble-data-labeling"],
         }
 
     async def start(self, request: BatchRequest, *, run_id: str | None = None) -> RunOutcome:
@@ -115,23 +114,23 @@ class HarnessService:
             started_at = utc_now()
             frozen_policy_digest = policy_digest(self.policy)
             frozen_loop_config = LoopConfig(max_revision_rounds=self.settings.max_revision_rounds)
-            frozen_provider_config = get_provider_snapshot(self.provider)
+            frozen_ensemble_config = self.ensemble.snapshot()
             initial = {
                 "schema_version": SCHEMA_VERSION,
                 "harness_version": __version__,
                 "run_id": run_id,
                 "input_digest": batch_digest(request),
-                "policy_version": self.policy.version,
                 "policy_digest": frozen_policy_digest,
-                "provider_config": frozen_provider_config.model_dump(mode="json"),
-                "provider_config_digest": provider_config_digest(frozen_provider_config),
+                "ensemble_config": frozen_ensemble_config.model_dump(mode="json"),
+                "ensemble_config_digest": ensemble_config_digest(frozen_ensemble_config),
                 "loop_config": frozen_loop_config.model_dump(mode="json"),
                 "loop_config_digest": loop_config_digest(frozen_loop_config),
                 "started_at": started_at,
                 "items": [item.model_dump(mode="json") for item in request.items],
                 "policy": self.policy.model_dump(mode="json"),
-                "analyses_by_id": {},
-                "analysis_history_by_id": {},
+                "labeler_records_by_key": {},
+                "judge_analyses_by_id": {},
+                "judge_history_by_id": {},
                 "revision_directives_by_id": {},
                 "audit_events": {
                     "batch:started": {
@@ -178,20 +177,20 @@ class HarnessService:
             snapshot = await graph.aget_state(config)
             if not snapshot.values:
                 raise RunNotFoundError(f"run not found: {run_id}")
-            _, _, _, frozen_provider_config = validate_checkpoint_provenance(
+            _, _, _, frozen_ensemble_config = validate_checkpoint_provenance(
                 snapshot.values, expected_run_id=run_id
             )
-            current_provider_config = get_provider_snapshot(self.provider)
+            current_ensemble_config = self.ensemble.snapshot()
             if not hmac.compare_digest(
-                provider_config_digest(current_provider_config),
-                snapshot.values["provider_config_digest"],
+                ensemble_config_digest(current_ensemble_config),
+                snapshot.values["ensemble_config_digest"],
             ):
                 raise RunConflictError(
-                    "configured provider does not match the frozen provider for this run"
+                    "configured ensemble does not match the frozen five-model ensemble"
                 )
-            if current_provider_config != frozen_provider_config:
+            if current_ensemble_config != frozen_ensemble_config:
                 raise RunConflictError(
-                    "configured provider does not match the frozen provider for this run"
+                    "configured ensemble does not match the frozen five-model ensemble"
                 )
             if snapshot.interrupts:
                 raise RunConflictError("run needs human review; use resume instead")
@@ -251,7 +250,7 @@ class HarnessService:
             result = await graph.ainvoke(
                 graph_input,
                 config=config,
-                context=HarnessContext(provider=self.provider),
+                context=HarnessContext(ensemble=self.ensemble),
                 durability="sync",
                 version="v2",
             )

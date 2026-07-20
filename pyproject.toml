@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langgraph-harness-demo"
-version = "0.2.0"
-description = "A durable, auditable text-moderation Harness with bounded LangGraph loops"
+version = "0.3.0"
+description = "A durable four-labeler and one-judge data-labeling Harness built with LangGraph"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { text = "MIT" }

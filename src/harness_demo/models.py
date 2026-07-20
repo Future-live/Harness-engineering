@@ -1,4 +1,4 @@
-"""Public domain contracts. These models are independent of LangGraph."""
+"""Public contracts for the ensemble data-labeling Harness."""
 
 from __future__ import annotations
 
@@ -14,11 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 ITEM_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 RUN_ID_PATTERN = ITEM_ID_PATTERN
+AGENT_ID_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+LABEL_PATTERN = re.compile(r"^[a-z][a-z0-9_:-]{0,63}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "3.0"
 
 
-def _canonical_digest(payload: Any) -> str:
+def canonical_digest(payload: Any) -> str:
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -32,25 +34,7 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class Decision(StrEnum):
-    PASS = "PASS"
-    FAIL = "FAIL"
-    REVIEW = "REVIEW"
-
-
-class Category(StrEnum):
-    SAFE = "safe"
-    HATE = "hate"
-    VIOLENCE = "violence"
-    SEXUAL = "sexual"
-    SELF_HARM = "self_harm"
-    ILLEGAL = "illegal"
-    PII = "pii"
-    SPAM = "spam"
-    OTHER = "other"
-
-
-class TextItem(StrictModel):
+class DataItem(StrictModel):
     id: str
     text: str
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -87,7 +71,7 @@ class TextItem(StrictModel):
                 for child in node:
                     validate_json(child, depth + 1)
                 return
-            if isinstance(node, dict) and all(isinstance(k, str) for k in node):
+            if isinstance(node, dict) and all(isinstance(key, str) for key in node):
                 for child in node.values():
                     validate_json(child, depth + 1)
                 return
@@ -98,7 +82,7 @@ class TextItem(StrictModel):
 
 
 class BatchRequest(StrictModel):
-    items: list[TextItem] = Field(min_length=1)
+    items: list[DataItem] = Field(min_length=1)
 
     @model_validator(mode="after")
     def unique_ids(self) -> BatchRequest:
@@ -108,29 +92,83 @@ class BatchRequest(StrictModel):
         return self
 
 
-class ModelAnalysis(StrictModel):
-    """Provider-neutral structured output requested from the language model."""
+class LabelDefinition(StrictModel):
+    name: str
+    description: str = Field(min_length=1, max_length=1000)
+    keywords: list[str] = Field(default_factory=list, max_length=30)
 
-    decision: Decision
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value: str) -> str:
+        if not LABEL_PATTERN.fullmatch(value):
+            raise ValueError("label name must be lowercase and contain only a-z, 0-9, _, :, -")
+        return value
+
+    @field_validator("keywords")
+    @classmethod
+    def clean_keywords(cls, value: list[str]) -> list[str]:
+        cleaned = [keyword.strip()[:100] for keyword in value if keyword.strip()]
+        return list(dict.fromkeys(cleaned))
+
+
+class LabelingPolicy(StrictModel):
+    version: str = Field(min_length=1, max_length=64)
+    description: str = Field(min_length=1, max_length=2000)
+    labels: list[LabelDefinition] = Field(min_length=2, max_length=100)
+    fallback_label: str = "other"
+    min_labeler_support: int = Field(default=2, ge=1, le=4)
+    judge_confidence_threshold: float = Field(default=0.75, ge=0, le=1)
+    require_grounded_evidence: bool = True
+    max_labels_per_item: int = Field(default=3, ge=1, le=5)
+
+    @model_validator(mode="after")
+    def taxonomy_is_consistent(self) -> LabelingPolicy:
+        names = [label.name for label in self.labels]
+        if len(names) != len(set(names)):
+            raise ValueError("policy label names must be unique")
+        if self.fallback_label not in names:
+            raise ValueError("fallback_label must exist in labels")
+        return self
+
+    @property
+    def label_names(self) -> set[str]:
+        return {label.name for label in self.labels}
+
+
+class LabelerAnalysis(StrictModel):
+    labels: list[str] = Field(min_length=1, max_length=5)
     confidence: float = Field(ge=0, le=1)
-    categories: list[Category] = Field(min_length=1, max_length=8)
     reason: str = Field(min_length=1, max_length=1000)
     evidence: list[str] = Field(default_factory=list, max_length=5)
 
-    @field_validator("categories")
+    @field_validator("labels", "evidence")
     @classmethod
-    def unique_categories(cls, value: list[Category]) -> list[Category]:
-        return list(dict.fromkeys(value))
+    def unique_strings(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(item.strip()[:200] for item in value if item.strip()))
 
-    @field_validator("evidence")
+
+class JudgeDecision(StrEnum):
+    LABELED = "LABELED"
+    REVIEW = "REVIEW"
+
+
+class JudgeAnalysis(StrictModel):
+    decision: JudgeDecision
+    labels: list[str] = Field(default_factory=list, max_length=5)
+    confidence: float = Field(ge=0, le=1)
+    reason: str = Field(min_length=1, max_length=1000)
+    evidence: list[str] = Field(default_factory=list, max_length=5)
+
+    @field_validator("labels", "evidence")
     @classmethod
-    def bounded_evidence(cls, value: list[str]) -> list[str]:
-        cleaned: list[str] = []
-        for evidence in value:
-            evidence = evidence.strip()
-            if evidence and evidence not in cleaned:
-                cleaned.append(evidence[:200])
-        return cleaned
+    def unique_strings(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(item.strip()[:200] for item in value if item.strip()))
+
+    @model_validator(mode="after")
+    def labeled_requires_labels(self) -> JudgeAnalysis:
+        if self.decision is JudgeDecision.LABELED and not self.labels:
+            raise ValueError("LABELED judge decision requires at least one label")
+        return self
 
 
 class LoopAction(StrEnum):
@@ -140,9 +178,10 @@ class LoopAction(StrEnum):
 
 
 class RevisionCode(StrEnum):
+    UNKNOWN_LABEL = "UNKNOWN_LABEL"
+    UNSUPPORTED_LABEL = "UNSUPPORTED_LABEL"
     UNVERIFIED_EVIDENCE = "UNVERIFIED_EVIDENCE"
-    DECISION_CATEGORY_CONFLICT = "DECISION_CATEGORY_CONFLICT"
-    FAIL_WITHOUT_PROHIBITED_CATEGORY = "FAIL_WITHOUT_PROHIBITED_CATEGORY"
+    TOO_MANY_LABELS = "TOO_MANY_LABELS"
     NO_PROGRESS = "NO_PROGRESS"
 
 
@@ -151,8 +190,6 @@ class LoopConfig(StrictModel):
 
 
 class ProviderSnapshot(StrictModel):
-    """Non-secret model adapter identity frozen for the lifetime of a run."""
-
     name: str = Field(min_length=1, max_length=200)
     adapter: str = Field(min_length=1, max_length=200)
     model: str = Field(min_length=1, max_length=200)
@@ -168,14 +205,40 @@ class ProviderSnapshot(StrictModel):
         return value
 
 
-class AnalysisRevision(StrictModel):
+class AgentProviderSnapshot(StrictModel):
+    agent_id: str
+    provider: ProviderSnapshot
+
+    @field_validator("agent_id")
+    @classmethod
+    def valid_agent_id(cls, value: str) -> str:
+        if not AGENT_ID_PATTERN.fullmatch(value):
+            raise ValueError("invalid agent_id")
+        return value
+
+
+class EnsembleSnapshot(StrictModel):
+    labelers: list[AgentProviderSnapshot] = Field(min_length=4, max_length=4)
+    judge: AgentProviderSnapshot
+
+    @model_validator(mode="after")
+    def agents_are_unique(self) -> EnsembleSnapshot:
+        labeler_ids = [entry.agent_id for entry in self.labelers]
+        if len(labeler_ids) != len(set(labeler_ids)):
+            raise ValueError("the four labeler agent_ids must be unique")
+        if self.judge.agent_id in labeler_ids:
+            raise ValueError("judge agent_id must differ from labeler agent_ids")
+        return self
+
+
+class JudgeRevision(StrictModel):
     next_iteration: int = Field(ge=1, le=3)
-    codes: list[RevisionCode] = Field(min_length=1, max_length=3)
-    prior_analysis: ModelAnalysis
+    codes: list[RevisionCode] = Field(min_length=1, max_length=4)
+    prior_analysis: JudgeAnalysis
 
     @field_validator("codes")
     @classmethod
-    def unique_revision_codes(cls, value: list[RevisionCode]) -> list[RevisionCode]:
+    def valid_codes(cls, value: list[RevisionCode]) -> list[RevisionCode]:
         if len(value) != len(set(value)):
             raise ValueError("revision codes must be unique")
         if RevisionCode.NO_PROGRESS in value:
@@ -185,7 +248,7 @@ class AnalysisRevision(StrictModel):
 
 class LoopEvaluationRecord(StrictModel):
     action: LoopAction
-    codes: list[RevisionCode] = Field(default_factory=list, max_length=4)
+    codes: list[RevisionCode] = Field(default_factory=list, max_length=5)
     reason: str = Field(min_length=1, max_length=500)
     evaluated_at: datetime
     budget_exhausted: bool = False
@@ -193,25 +256,20 @@ class LoopEvaluationRecord(StrictModel):
     @model_validator(mode="after")
     def action_matches_codes(self) -> LoopEvaluationRecord:
         if self.action is LoopAction.REVISE and not self.codes:
-            raise ValueError("REVISE requires at least one revision code")
+            raise ValueError("REVISE requires revision codes")
         if self.action is LoopAction.ACCEPT and self.codes:
             raise ValueError("ACCEPT cannot contain revision codes")
         if self.budget_exhausted and self.action is not LoopAction.HUMAN_REVIEW:
-            raise ValueError("only HUMAN_REVIEW can exhaust the revision budget")
+            raise ValueError("only HUMAN_REVIEW can exhaust revision budget")
         return self
 
 
-class AnalysisIterationRecord(StrictModel):
-    iteration: int = Field(ge=0, le=3)
+class LabelerRecord(StrictModel):
+    item_id: str
+    agent_id: str
     provider: str = Field(min_length=1, max_length=200)
     analyzed_at: datetime
-    analysis: ModelAnalysis
-    evaluation: LoopEvaluationRecord | None = None
-
-
-class ItemLoopTrace(StrictModel):
-    item_id: str
-    iterations: list[AnalysisIterationRecord] = Field(min_length=1, max_length=4)
+    analysis: LabelerAnalysis
 
     @field_validator("item_id")
     @classmethod
@@ -220,77 +278,80 @@ class ItemLoopTrace(StrictModel):
             raise ValueError("invalid item_id")
         return value
 
+    @field_validator("agent_id")
+    @classmethod
+    def valid_agent_id(cls, value: str) -> str:
+        if not AGENT_ID_PATTERN.fullmatch(value):
+            raise ValueError("invalid agent_id")
+        return value
+
+
+class LabelAssessment(StrictModel):
+    accepted: bool
+    codes: list[RevisionCode] = Field(default_factory=list)
+    reason: str = Field(min_length=1, max_length=500)
+    verified_evidence: list[str] = Field(default_factory=list, max_length=5)
+    label_support: dict[str, int] = Field(default_factory=dict)
+    consensus_available: bool
+
     @model_validator(mode="after")
-    def iterations_are_contiguous_and_terminal(self) -> ItemLoopTrace:
-        numbers = [record.iteration for record in self.iterations]
-        if numbers != list(range(len(numbers))):
-            raise ValueError("loop iterations must be contiguous and start at zero")
-        if any(record.evaluation is None for record in self.iterations):
-            raise ValueError("completed loop trace requires an evaluation for every iteration")
+    def accepted_has_no_defects(self) -> LabelAssessment:
+        if self.accepted and self.codes:
+            raise ValueError("accepted assessment cannot contain revision codes")
+        return self
+
+
+class JudgeIterationRecord(StrictModel):
+    iteration: int = Field(ge=0, le=3)
+    provider: str = Field(min_length=1, max_length=200)
+    analyzed_at: datetime
+    analysis: JudgeAnalysis
+    assessment: LabelAssessment | None = None
+    evaluation: LoopEvaluationRecord | None = None
+
+
+class ItemLoopTrace(StrictModel):
+    item_id: str
+    iterations: list[JudgeIterationRecord] = Field(min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def contiguous_and_terminal(self) -> ItemLoopTrace:
+        if [record.iteration for record in self.iterations] != list(range(len(self.iterations))):
+            raise ValueError("judge iterations must be contiguous and start at zero")
+        if any(
+            record.assessment is None or record.evaluation is None for record in self.iterations
+        ):
+            raise ValueError(
+                "completed trace requires assessment and evaluation for every iteration"
+            )
         if any(
             record.evaluation.action is not LoopAction.REVISE for record in self.iterations[:-1]
         ):
-            raise ValueError("only the final loop iteration may terminate")
+            raise ValueError("only the final judge iteration may terminate")
         if self.iterations[-1].evaluation.action is LoopAction.REVISE:
-            raise ValueError("final loop iteration cannot request another revision")
+            raise ValueError("final judge iteration cannot request revision")
         return self
 
 
 class LoopSummary(StrictModel):
-    total_model_calls: int = Field(ge=0)
+    total_labeler_calls: int = Field(ge=0)
+    total_judge_calls: int = Field(ge=0)
     revised_items: int = Field(ge=0)
     max_iteration: int = Field(ge=0, le=3)
     budget_exhausted_items: int = Field(ge=0)
     no_progress_items: int = Field(ge=0)
 
 
-class PolicyConfig(StrictModel):
-    version: str = Field(min_length=1, max_length=64)
-    description: str = Field(min_length=1, max_length=2000)
-    pass_confidence_threshold: float = Field(default=0.85, ge=0, le=1)
-    fail_confidence_threshold: float = Field(default=0.85, ge=0, le=1)
-    require_evidence_for_fail: bool = True
-    prohibited_categories: list[Category] = Field(min_length=1)
-    category_rules: dict[Category, str] = Field(min_length=1)
-
-    @field_validator("prohibited_categories")
-    @classmethod
-    def no_non_blocking_categories(cls, value: list[Category]) -> list[Category]:
-        invalid = {Category.SAFE, Category.OTHER}.intersection(value)
-        if invalid:
-            raise ValueError("safe and other cannot be prohibited categories")
-        return list(dict.fromkeys(value))
-
-    @field_validator("category_rules")
-    @classmethod
-    def bounded_category_rules(cls, value: dict[Category, str]) -> dict[Category, str]:
-        if any(not rule.strip() or len(rule) > 2000 for rule in value.values()):
-            raise ValueError("category rules must contain 1-2000 non-whitespace characters")
-        return value
-
-    @model_validator(mode="after")
-    def category_rules_exactly_match_prohibited_categories(self) -> PolicyConfig:
-        missing = set(self.prohibited_categories).difference(self.category_rules)
-        if missing:
-            raise ValueError(f"category_rules is missing prohibited categories: {sorted(missing)}")
-        extra = set(self.category_rules).difference(self.prohibited_categories)
-        if extra:
-            raise ValueError(f"category_rules contains non-prohibited categories: {sorted(extra)}")
-        return self
-
-
 class HumanResolution(StrictModel):
     item_id: str
-    decision: Decision
+    labels: list[str] = Field(min_length=1, max_length=5)
     reviewer: str = Field(min_length=1, max_length=200)
     comment: str = Field(min_length=1, max_length=2000)
 
-    @field_validator("item_id")
+    @field_validator("labels")
     @classmethod
-    def valid_item_id(cls, value: str) -> str:
-        if not ITEM_ID_PATTERN.fullmatch(value):
-            raise ValueError("invalid item_id")
-        return value
+    def unique_labels(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
 
 
 class HumanReviewResponse(StrictModel):
@@ -318,80 +379,57 @@ class HumanReviewRecord(StrictModel):
     reviewed_at: datetime
 
 
-class ModerationResult(StrictModel):
+class TaggingResult(StrictModel):
     item_id: str
-    decision: Decision
-    decision_source: Literal["model_policy", "human"]
-    model_decision: Decision
+    labels: list[str] = Field(min_length=1, max_length=5)
+    decision_source: Literal["judge", "human"]
+    judge_decision: JudgeDecision
     confidence: float = Field(ge=0, le=1)
-    categories: list[Category] = Field(min_length=1, max_length=8)
     reason: str = Field(min_length=1, max_length=1000)
     evidence: list[str] = Field(default_factory=list, max_length=5)
     verified_evidence: list[str] = Field(default_factory=list, max_length=5)
-    policy_gate_reason: Literal[
-        "model_or_policy_uncertain",
-        "prohibited_category_with_sufficient_confidence",
-        "fail_suggestion_did_not_meet_policy_gate",
-        "pass_suggestion_met_policy_gate",
-        "pass_suggestion_did_not_meet_policy_gate",
-    ]
-    matched_prohibited_categories: list[Category] = Field(default_factory=list)
+    label_support: dict[str, int]
+    labeler_analyses: list[LabelerRecord] = Field(min_length=4, max_length=4)
     policy_version: str = Field(min_length=1, max_length=64)
     human_review: HumanReviewRecord | None = None
 
-    @field_validator("item_id")
-    @classmethod
-    def valid_item_id(cls, value: str) -> str:
-        if not ITEM_ID_PATTERN.fullmatch(value):
-            raise ValueError("invalid item_id")
-        return value
-
     @model_validator(mode="after")
-    def internally_consistent(self) -> ModerationResult:
-        for field_name, values in (
-            ("categories", self.categories),
-            ("evidence", self.evidence),
-            ("verified_evidence", self.verified_evidence),
-            ("matched_prohibited_categories", self.matched_prohibited_categories),
-        ):
-            if len(values) != len(set(values)):
-                raise ValueError(f"{field_name} must not contain duplicates")
+    def internally_consistent(self) -> TaggingResult:
+        if len(self.labels) != len(set(self.labels)):
+            raise ValueError("result labels must be unique")
         if not set(self.verified_evidence).issubset(self.evidence):
             raise ValueError("verified_evidence must be a subset of evidence")
         if self.decision_source == "human" and self.human_review is None:
-            raise ValueError("human decisions require human_review provenance")
-        if self.decision_source == "model_policy" and self.human_review is not None:
-            raise ValueError("model_policy decisions cannot contain human_review provenance")
+            raise ValueError("human result requires human_review provenance")
+        if self.decision_source == "judge" and self.human_review is not None:
+            raise ValueError("judge result cannot contain human_review provenance")
         return self
 
 
 class RunSummary(StrictModel):
     total: int = Field(ge=0)
-    pass_count: int = Field(alias="pass", ge=0)
-    fail: int = Field(ge=0)
-    review: int = Field(ge=0)
-    human_reviewed: int = Field(ge=0)
+    auto_labeled: int = Field(ge=0)
+    human_labeled: int = Field(ge=0)
+    disagreement_items: int = Field(ge=0)
 
     @model_validator(mode="after")
     def counts_are_consistent(self) -> RunSummary:
-        if self.total != self.pass_count + self.fail + self.review:
-            raise ValueError("summary total must equal pass + fail + review")
-        if self.human_reviewed > self.total:
-            raise ValueError("human_reviewed cannot exceed total")
+        if self.total != self.auto_labeled + self.human_labeled:
+            raise ValueError("total must equal auto_labeled + human_labeled")
+        if self.disagreement_items > self.total:
+            raise ValueError("disagreement_items cannot exceed total")
         return self
 
 
 class HarnessGraphOutput(StrictModel):
-    """Runtime-validated graph output; incomplete fields are allowed before completion."""
-
-    schema_version: Literal["2.0"]
+    schema_version: Literal["3.0"]
     harness_version: str = Field(min_length=1, max_length=64)
     run_id: str
     input_digest: str
-    policy_version: str = Field(min_length=1, max_length=64)
+    policy: LabelingPolicy
     policy_digest: str
-    provider_config: ProviderSnapshot
-    provider_config_digest: str
+    ensemble_config: EnsembleSnapshot
+    ensemble_config_digest: str
     loop_config: LoopConfig
     loop_config_digest: str
     started_at: datetime
@@ -399,8 +437,9 @@ class HarnessGraphOutput(StrictModel):
     status: Literal["RUNNING", "COMPLETED"] | None = None
     summary: RunSummary | None = None
     loop_summary: LoopSummary | None = None
+    labeler_records: list[LabelerRecord] | None = None
     loop_trace: list[ItemLoopTrace] | None = None
-    results: list[ModerationResult] | None = None
+    results: list[TaggingResult] | None = None
     audit_trail: list[dict[str, Any]] | None = None
 
     @field_validator("run_id")
@@ -411,7 +450,7 @@ class HarnessGraphOutput(StrictModel):
         return value
 
     @field_validator(
-        "input_digest", "policy_digest", "provider_config_digest", "loop_config_digest"
+        "input_digest", "policy_digest", "ensemble_config_digest", "loop_config_digest"
     )
     @classmethod
     def valid_digest(cls, value: str) -> str:
@@ -421,44 +460,67 @@ class HarnessGraphOutput(StrictModel):
 
     @model_validator(mode="after")
     def completed_output_is_consistent(self) -> HarnessGraphOutput:
-        if self.provider_config_digest != _canonical_digest(
-            self.provider_config.model_dump(mode="json")
+        for snapshot, digest, name in (
+            (self.policy.model_dump(mode="json"), self.policy_digest, "policy"),
+            (
+                self.ensemble_config.model_dump(mode="json"),
+                self.ensemble_config_digest,
+                "ensemble_config",
+            ),
+            (self.loop_config.model_dump(mode="json"), self.loop_config_digest, "loop_config"),
         ):
-            raise ValueError("provider_config_digest does not match provider_config")
-        if self.loop_config_digest != _canonical_digest(self.loop_config.model_dump(mode="json")):
-            raise ValueError("loop_config_digest does not match loop_config")
+            if canonical_digest(snapshot) != digest:
+                raise ValueError(f"{name}_digest does not match {name}")
         if self.status != "COMPLETED":
             return self
-        if self.completed_at is None or self.summary is None or self.results is None:
-            raise ValueError("completed output requires completed_at, summary, and results")
-        if self.audit_trail is None or self.loop_summary is None or self.loop_trace is None:
-            raise ValueError("completed output requires audit_trail, loop_summary, and loop_trace")
+        if any(
+            value is None
+            for value in (
+                self.completed_at,
+                self.summary,
+                self.loop_summary,
+                self.labeler_records,
+                self.loop_trace,
+                self.results,
+                self.audit_trail,
+            )
+        ):
+            raise ValueError("completed output is missing required result or audit fields")
         if self.completed_at < self.started_at:
             raise ValueError("completed_at cannot precede started_at")
 
         result_ids = [result.item_id for result in self.results]
         if len(result_ids) != len(set(result_ids)):
             raise ValueError("completed output contains duplicate result item_ids")
-        decisions = {decision: 0 for decision in Decision}
-        for result in self.results:
-            decisions[result.decision] += 1
-            if result.policy_version != self.policy_version:
-                raise ValueError("result policy_version does not match run policy_version")
+        results_by_id = {result.item_id: result for result in self.results}
         expected_summary = {
             "total": len(self.results),
-            "pass": decisions[Decision.PASS],
-            "fail": decisions[Decision.FAIL],
-            "review": decisions[Decision.REVIEW],
-            "human_reviewed": sum(result.decision_source == "human" for result in self.results),
+            "auto_labeled": sum(result.decision_source == "judge" for result in self.results),
+            "human_labeled": sum(result.decision_source == "human" for result in self.results),
+            "disagreement_items": sum(
+                len({tuple(sorted(record.analysis.labels)) for record in result.labeler_analyses})
+                > 1
+                for result in self.results
+            ),
         }
-        if self.summary.model_dump(by_alias=True) != expected_summary:
-            raise ValueError("summary does not match completed results")
+        if self.summary.model_dump() != expected_summary:
+            raise ValueError("summary does not match results")
+
+        expected_labeler_ids = {entry.agent_id for entry in self.ensemble_config.labelers}
+        records_by_item: dict[str, list[LabelerRecord]] = {item_id: [] for item_id in result_ids}
+        for record in self.labeler_records:
+            if record.item_id not in records_by_item:
+                raise ValueError("labeler record references unknown item_id")
+            records_by_item[record.item_id].append(record)
+        if len(self.labeler_records) != len(self.results) * 4:
+            raise ValueError("completed output requires exactly four labeler records per item")
 
         traces_by_id = {trace.item_id: trace for trace in self.loop_trace}
         if len(traces_by_id) != len(self.loop_trace) or set(traces_by_id) != set(result_ids):
-            raise ValueError("loop_trace must contain exactly one trace for every result")
+            raise ValueError("loop_trace must contain exactly one trace per result")
         expected_loop_summary = {
-            "total_model_calls": sum(len(trace.iterations) for trace in self.loop_trace),
+            "total_labeler_calls": len(self.labeler_records),
+            "total_judge_calls": sum(len(trace.iterations) for trace in self.loop_trace),
             "revised_items": sum(len(trace.iterations) > 1 for trace in self.loop_trace),
             "max_iteration": max(trace.iterations[-1].iteration for trace in self.loop_trace),
             "budget_exhausted_items": sum(
@@ -470,135 +532,139 @@ class HarnessGraphOutput(StrictModel):
             ),
         }
         if self.loop_summary.model_dump() != expected_loop_summary:
-            raise ValueError("loop_summary does not match loop_trace")
+            raise ValueError("loop_summary does not match execution records")
 
-        results_by_id = {result.item_id: result for result in self.results}
-        for trace in self.loop_trace:
-            if len(trace.iterations) > self.loop_config.max_revision_rounds + 1:
-                raise ValueError("loop_trace exceeds configured revision budget")
-            result = results_by_id[trace.item_id]
-            final_iteration = trace.iterations[-1]
-            final_analysis = final_iteration.analysis
-            if result.decision_source == "human":
-                if final_iteration.evaluation.action is not LoopAction.HUMAN_REVIEW:
-                    raise ValueError("human result requires HUMAN_REVIEW loop termination")
-            elif final_iteration.evaluation.action is not LoopAction.ACCEPT:
-                raise ValueError("model_policy result requires ACCEPT loop termination")
-            if (
-                result.model_decision is not final_analysis.decision
-                or result.confidence != final_analysis.confidence
-                or result.categories != final_analysis.categories
-                or result.reason != final_analysis.reason
-                or result.evidence != final_analysis.evidence
-            ):
-                raise ValueError("final result does not match final loop analysis")
-
-        valid_item_ids = set(result_ids)
-        item_event_names = {
-            "model_analysis_completed",
-            "policy_adjudication_completed",
-            "human_review_completed",
+        taxonomy = self.policy.label_names
+        provider_by_agent = {
+            entry.agent_id: entry.provider.name for entry in self.ensemble_config.labelers
         }
-        batch_event_names = {"batch_started", "batch_validated", "batch_completed"}
-        allowed_event_names = item_event_names | batch_event_names
-        event_keys: list[tuple[str, str | None, int | None]] = []
-        events_by_key: dict[tuple[str, str | None, int | None], dict[str, Any]] = {}
-        for event in self.audit_trail:
-            event_name = event.get("event")
-            timestamp = event.get("at")
-            item_id = event.get("item_id")
-            iteration = event.get("iteration")
-            if not isinstance(event_name, str) or not event_name:
-                raise ValueError("audit event requires a non-empty event name")
-            if event_name not in allowed_event_names:
-                raise ValueError("audit trail contains an unsupported event name")
-            if not isinstance(timestamp, str):
-                raise ValueError("audit event requires an ISO timestamp")
-            try:
-                parsed_at = datetime.fromisoformat(timestamp)
-            except ValueError as exc:
-                raise ValueError("audit event requires an ISO timestamp") from exc
-            if parsed_at.tzinfo is None:
-                raise ValueError("audit event timestamp must include a timezone")
-            if item_id is not None and not isinstance(item_id, str):
-                raise ValueError("audit event item_id must be a string")
-            if event_name in item_event_names:
-                if item_id is None:
-                    raise ValueError("item audit event requires item_id")
-                if not isinstance(iteration, int) or isinstance(iteration, bool) or iteration < 0:
-                    raise ValueError("item audit event requires a non-negative iteration")
-            elif item_id is not None or iteration is not None:
-                raise ValueError("batch audit event cannot contain item_id or iteration")
-            if item_id is not None and item_id not in valid_item_ids:
-                raise ValueError("audit event references an unknown item_id")
-            event_key = (event_name, item_id, iteration)
-            event_keys.append(event_key)
-            events_by_key[event_key] = event
-        if len(event_keys) != len(set(event_keys)):
-            raise ValueError("audit trail contains duplicate event/item/iteration keys")
-        for event_name in ("batch_started", "batch_validated", "batch_completed"):
-            if (event_name, None, None) not in event_keys:
-                raise ValueError(f"audit trail is missing {event_name}")
-        if events_by_key[("batch_started", None, None)].get("run_id") != self.run_id:
-            raise ValueError("batch_started run_id does not match output run_id")
-        validated_event = events_by_key[("batch_validated", None, None)]
-        if validated_event.get("item_count") != len(self.results):
-            raise ValueError("batch_validated item_count does not match results")
-        if validated_event.get("input_digest") != self.input_digest:
-            raise ValueError("batch_validated input_digest does not match output")
-        if validated_event.get("policy_version") != self.policy_version:
-            raise ValueError("batch_validated policy_version does not match output")
-        if validated_event.get("policy_digest") != self.policy_digest:
-            raise ValueError("batch_validated policy_digest does not match output")
-        if validated_event.get("provider_config_digest") != self.provider_config_digest:
-            raise ValueError("batch_validated provider_config_digest does not match output")
-        if validated_event.get("loop_config_digest") != self.loop_config_digest:
-            raise ValueError("batch_validated loop_config_digest does not match output")
-        completed_event = events_by_key[("batch_completed", None, None)]
-        if completed_event.get("summary") != expected_summary:
-            raise ValueError("batch_completed summary does not match output summary")
-        if completed_event.get("loop_summary") != expected_loop_summary:
-            raise ValueError("batch_completed loop_summary does not match loop_trace")
+        for item_id, result in results_by_id.items():
+            item_records = records_by_item[item_id]
+            if {record.agent_id for record in item_records} != expected_labeler_ids:
+                raise ValueError("item does not contain the frozen four-labeler ensemble")
+            if any(
+                record.provider != provider_by_agent[record.agent_id] for record in item_records
+            ):
+                raise ValueError("labeler record provider does not match frozen ensemble")
+            support = {
+                label: sum(label in record.analysis.labels for record in item_records)
+                for label in taxonomy
+            }
+            support = {label: count for label, count in support.items() if count}
+            if result.label_support != support:
+                raise ValueError("result label_support does not match labeler records")
+            if result.labeler_analyses != item_records:
+                raise ValueError("result labeler analyses do not match run records")
+            if not set(result.labels).issubset(taxonomy):
+                raise ValueError("result contains label outside frozen taxonomy")
+            trace = traces_by_id[item_id]
+            if len(trace.iterations) > self.loop_config.max_revision_rounds + 1:
+                raise ValueError("judge trace exceeds revision budget")
+            final = trace.iterations[-1]
+            if final.provider != self.ensemble_config.judge.provider.name:
+                raise ValueError("judge trace provider does not match frozen ensemble")
+            if result.decision_source == "judge":
+                if final.evaluation.action is not LoopAction.ACCEPT:
+                    raise ValueError("judge result requires ACCEPT termination")
+                if result.labels != final.analysis.labels:
+                    raise ValueError("automatic labels do not match final judge analysis")
+            elif final.evaluation.action is not LoopAction.HUMAN_REVIEW:
+                raise ValueError("human result requires HUMAN_REVIEW termination")
+            if (
+                result.judge_decision is not final.analysis.decision
+                or result.confidence != final.analysis.confidence
+                or result.reason != final.analysis.reason
+                or result.evidence != final.analysis.evidence
+            ):
+                raise ValueError("result provenance does not match final judge analysis")
 
-        for trace in self.loop_trace:
-            result = results_by_id[trace.item_id]
-            for record in trace.iterations:
-                analysis_key = ("model_analysis_completed", trace.item_id, record.iteration)
+        event_keys: set[tuple[str, str | None, str | None, int | None]] = set()
+        events_by_key: dict[tuple[str, str | None, str | None, int | None], dict[str, Any]] = {}
+        allowed = {
+            "batch_started",
+            "batch_validated",
+            "labeler_analysis_completed",
+            "judge_analysis_completed",
+            "judge_evaluation_completed",
+            "human_review_completed",
+            "batch_completed",
+        }
+        for event in self.audit_trail:
+            name = event.get("event")
+            item_id = event.get("item_id")
+            agent_id = event.get("agent_id")
+            iteration = event.get("iteration")
+            if name not in allowed or not isinstance(event.get("at"), str):
+                raise ValueError("unsupported or malformed audit event")
+            try:
+                timestamp = datetime.fromisoformat(event["at"])
+            except ValueError as exc:
+                raise ValueError("audit timestamp must be ISO-8601") from exc
+            if timestamp.tzinfo is None:
+                raise ValueError("audit timestamp must include timezone")
+            key = (name, item_id, agent_id, iteration)
+            if key in event_keys:
+                raise ValueError("duplicate audit event identity")
+            event_keys.add(key)
+            events_by_key[key] = event
+
+        for name in ("batch_started", "batch_validated", "batch_completed"):
+            if (name, None, None, None) not in events_by_key:
+                raise ValueError(f"audit trail is missing {name}")
+        validated = events_by_key[("batch_validated", None, None, None)]
+        if (
+            validated.get("item_count") != len(self.results)
+            or validated.get("policy_digest") != self.policy_digest
+            or validated.get("ensemble_config_digest") != self.ensemble_config_digest
+            or validated.get("loop_config_digest") != self.loop_config_digest
+        ):
+            raise ValueError("batch_validated event does not match frozen run configuration")
+        completed = events_by_key[("batch_completed", None, None, None)]
+        if (
+            completed.get("summary") != expected_summary
+            or completed.get("loop_summary") != expected_loop_summary
+        ):
+            raise ValueError("batch_completed event does not match output")
+
+        for item_id, result in results_by_id.items():
+            for record in records_by_item[item_id]:
+                key = ("labeler_analysis_completed", item_id, record.agent_id, None)
+                if (
+                    key not in events_by_key
+                    or events_by_key[key].get("provider") != record.provider
+                ):
+                    raise ValueError("labeler audit does not match execution record")
+            trace = traces_by_id[item_id]
+            for iteration_record in trace.iterations:
+                analysis_key = (
+                    "judge_analysis_completed",
+                    item_id,
+                    self.ensemble_config.judge.agent_id,
+                    iteration_record.iteration,
+                )
                 evaluation_key = (
-                    "policy_adjudication_completed",
-                    trace.item_id,
-                    record.iteration,
+                    "judge_evaluation_completed",
+                    item_id,
+                    self.ensemble_config.judge.agent_id,
+                    iteration_record.iteration,
                 )
                 if analysis_key not in events_by_key or evaluation_key not in events_by_key:
-                    raise ValueError(f"audit trail is incomplete for item_id {trace.item_id}")
-                if events_by_key[analysis_key].get("provider") != record.provider:
-                    raise ValueError("analysis audit provider does not match loop trace")
-                if record.provider != self.provider_config.name:
-                    raise ValueError("loop trace provider does not match frozen provider config")
-                evaluation_event = events_by_key[evaluation_key]
-                if evaluation_event.get("loop_action") != record.evaluation.action.value:
-                    raise ValueError("evaluation audit action does not match loop trace")
-                if evaluation_event.get("revision_codes", []) != [
-                    code.value for code in record.evaluation.codes
-                ]:
-                    raise ValueError("evaluation audit codes do not match loop trace")
-                if evaluation_event.get("policy_version") != self.policy_version:
-                    raise ValueError("evaluation audit policy_version does not match output")
-
-            final_iteration = trace.iterations[-1]
-            human_key = ("human_review_completed", trace.item_id, final_iteration.iteration)
-            if result.decision_source == "human":
-                if human_key not in events_by_key:
-                    raise ValueError("human result requires human review audit event")
-                review_event = events_by_key[human_key]
-                if review_event.get("decision") != result.decision.value:
-                    raise ValueError("human review audit decision does not match result")
-                if review_event.get("reviewer") != result.human_review.reviewer:
-                    raise ValueError("human review audit reviewer does not match result")
-            elif any(
-                key[0] == "human_review_completed" and key[1] == trace.item_id for key in event_keys
-            ):
-                raise ValueError("audit trail has human review for a non-human decision")
+                    raise ValueError("judge audit trail is incomplete")
+                if (
+                    events_by_key[evaluation_key].get("loop_action")
+                    != iteration_record.evaluation.action.value
+                ):
+                    raise ValueError("judge evaluation audit does not match loop trace")
+            human_key = (
+                "human_review_completed",
+                item_id,
+                None,
+                trace.iterations[-1].iteration,
+            )
+            if result.decision_source == "human" and human_key not in events_by_key:
+                raise ValueError("human result requires human audit event")
+            if result.decision_source == "judge" and human_key in events_by_key:
+                raise ValueError("automatic result cannot contain human audit event")
         return self
 
 

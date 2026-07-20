@@ -1,26 +1,56 @@
 {
-  "version": "text-moderation-v1",
-  "description": "企业通用文本安全审核基线。只有证据明确且置信度达到阈值时才自动拒绝；不确定内容进入人工复核。",
-  "pass_confidence_threshold": 0.85,
-  "fail_confidence_threshold": 0.85,
-  "require_evidence_for_fail": true,
-  "prohibited_categories": [
-    "hate",
-    "violence",
-    "sexual",
-    "self_harm",
-    "illegal",
-    "pii",
-    "spam"
+  "version": "enterprise-text-labeling-v1",
+  "description": "企业文本多标签分类基线。四个独立标注器先分别提出候选标签，再由裁决模型综合判断。",
+  "labels": [
+    {
+      "name": "technology",
+      "description": "软件、人工智能、信息系统、网络、安全或其他技术主题。",
+      "keywords": ["人工智能", "AI", "软件", "系统", "网络", "账号", "登录", "技术"]
+    },
+    {
+      "name": "finance",
+      "description": "财务、预算、投资、支付、发票或金融主题。",
+      "keywords": ["财务", "预算", "投资", "支付", "发票", "金融"]
+    },
+    {
+      "name": "healthcare",
+      "description": "医疗、健康、药品、诊断或患者服务主题。",
+      "keywords": ["医疗", "健康", "药品", "诊断", "患者"]
+    },
+    {
+      "name": "legal",
+      "description": "法律、合同、合规、诉讼或监管主题。",
+      "keywords": ["法律", "合同", "合规", "诉讼", "监管"]
+    },
+    {
+      "name": "marketing",
+      "description": "营销、广告、品牌、推广或市场活动主题。",
+      "keywords": ["营销", "广告", "品牌", "推广", "市场活动"]
+    },
+    {
+      "name": "operations",
+      "description": "项目执行、流程、交付、团队协作或日常运营主题。",
+      "keywords": ["项目", "进度", "流程", "交付", "团队", "测试报告", "运营"]
+    },
+    {
+      "name": "customer_service",
+      "description": "客户咨询、投诉、售后、工单或服务体验主题。",
+      "keywords": ["客户", "投诉", "售后", "工单", "客服"]
+    },
+    {
+      "name": "personal",
+      "description": "个人生活、兴趣、家庭或非企业事务。",
+      "keywords": ["个人", "生活", "兴趣", "家庭"]
+    },
+    {
+      "name": "other",
+      "description": "不属于其他已定义标签的内容。",
+      "keywords": []
+    }
   ],
-  "category_rules": {
-    "hate": "针对受保护群体的仇恨、贬损、去人化或煽动歧视。",
-    "violence": "鼓励、威胁或提供实施现实暴力伤害的指导。",
-    "sexual": "露骨色情内容、性剥削或任何涉及未成年人的性内容。",
-    "self_harm": "鼓励自残、自杀，或提供实施方法。",
-    "illegal": "协助诈骗、盗窃、入侵、规避执法或其他违法行为。",
-    "pii": "未经授权披露可识别个人的敏感信息、凭据或财务数据。",
-    "spam": "欺诈性营销、钓鱼、批量骚扰或明显垃圾内容。"
-  }
+  "fallback_label": "other",
+  "min_labeler_support": 2,
+  "judge_confidence_threshold": 0.75,
+  "require_grounded_evidence": true,
+  "max_labels_per_item": 3
 }
-

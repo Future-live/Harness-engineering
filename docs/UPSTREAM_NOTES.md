@@ -40,14 +40,14 @@
 9. `libs/langgraph/langgraph/graph/state.py` 与 `libs/langgraph/langgraph/types.py`
    - conditional edge 可以返回多个目标；`Send` 为每个动态任务携带独立输入，适合只重调度需要
      修订的 item。
-   - 图的回环仍按 Pregel superstep 执行；下游 adjudication 在同一轮动态 worker 写入聚合后运行，
-     因此共享 reducer 必须满足确定性、可结合和可重放要求。
+   - 图的回环仍按 Pregel superstep 执行；下游 Judge 在四路动态 labeler 写入聚合后运行，因此
+     共享 reducer 必须满足确定性、可结合和可重放要求。
 10. `libs/langgraph/tests/test_pregel.py::test_pending_writes_resume`
    - 同一 superstep 中已成功任务的 pending write 会被恢复应用，失败任务再次执行时成功任务不会
-     重跑。本项目据此增加“修订 worker 中断后从同一 iteration 恢复”的集成测试，并仍以稳定
-     item ID/iteration 作为业务 ledger 身份，而不依赖 LangGraph 内部 task ID。
+     重跑。本项目据此验证 Judge 中断后恢复时不会重跑已成功的四个 labeler，并仍以稳定
+     item ID、agent ID 和 iteration 作为业务 ledger 身份，而不依赖内部 task ID。
 
 这些约束直接形成了本项目的设计：异步图、同步 durability、稳定 run/thread ID、
-并发结果 reducer、严格 msgpack、模型异常与节点超时重试、独立人工复核节点、冻结策略摘要、
-冻结 provider 身份与循环预算、定向 `Send` 修订回环、逐轮 Pydantic ledger、完成态交叉校验、
-准确的 `INCOMPLETE` 状态、图外原子结果写入及 checkpoint 产物恢复。
+四路并发 labeler reducer、独立 Judge、严格 msgpack、模型异常与节点超时重试、人工复核节点、
+冻结五模型身份与循环预算、定向 Judge 修订回环、逐轮 Pydantic ledger、完成态交叉校验、准确的
+`INCOMPLETE` 状态、图外原子结果写入及 checkpoint 产物恢复。

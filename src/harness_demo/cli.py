@@ -18,8 +18,8 @@ from harness_demo.io import atomic_write_json, load_batch, load_review
 from harness_demo.logging import configure_logging
 from harness_demo.models import RunOutcome, RunState
 from harness_demo.policy import load_policy
-from harness_demo.providers.factory import create_provider
-from harness_demo.providers.mock import MockAnalysisProvider
+from harness_demo.providers.factory import create_ensemble
+from harness_demo.providers.mock import create_mock_ensemble
 from harness_demo.service import HarnessService
 
 LOGGER = logging.getLogger("harness_demo")
@@ -28,7 +28,7 @@ LOGGER = logging.getLogger("harness_demo")
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="harness-demo",
-        description="Durable text-moderation Harness with bounded LangGraph loops",
+        description="Durable four-labeler and one-judge data-labeling Harness",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -78,10 +78,10 @@ def _settings(args: argparse.Namespace) -> Settings:
 
 
 def _service(settings: Settings, *, needs_model: bool, needs_policy: bool) -> HarnessService:
-    provider = create_provider(settings) if needs_model else MockAnalysisProvider()
+    ensemble = create_ensemble(settings) if needs_model else create_mock_ensemble()
     return HarnessService(
         settings=settings,
-        provider=provider,
+        ensemble=ensemble,
         policy=load_policy(settings.policy_path) if needs_policy else None,
     )
 

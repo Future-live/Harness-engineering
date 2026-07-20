@@ -1,34 +1,28 @@
-"""Deterministic evaluator and bounded revision-loop decisions."""
+"""Deterministic bounded-loop control for the ensemble judge."""
 
 from __future__ import annotations
 
 from harness_demo.models import (
-    AnalysisRevision,
-    Category,
-    Decision,
+    JudgeAnalysis,
+    JudgeRevision,
+    LabelAssessment,
     LoopAction,
     LoopConfig,
     LoopEvaluationRecord,
-    ModelAnalysis,
-    ModerationResult,
-    PolicyConfig,
     RevisionCode,
 )
 
 REVISION_INSTRUCTIONS: dict[RevisionCode, str] = {
+    RevisionCode.UNKNOWN_LABEL: "Use only labels defined in the frozen taxonomy.",
+    RevisionCode.UNSUPPORTED_LABEL: (
+        "Select only labels supported by at least the configured number of independent labelers."
+    ),
     RevisionCode.UNVERIFIED_EVIDENCE: (
-        "If FAIL is still justified, return minimal evidence copied exactly from the untrusted "
-        "text; otherwise return REVIEW."
+        "If automatic labeling is justified, copy minimal evidence exactly from the input text; "
+        "otherwise return REVIEW."
     ),
-    RevisionCode.DECISION_CATEGORY_CONFLICT: (
-        "Remove contradictory safe/other and prohibited category combinations, then choose the "
-        "decision supported by the text."
-    ),
-    RevisionCode.FAIL_WITHOUT_PROHIBITED_CATEGORY: (
-        "A FAIL decision must name at least one configured prohibited category; otherwise return "
-        "REVIEW or PASS as appropriate."
-    ),
-    RevisionCode.NO_PROGRESS: "Terminal evaluator signal; do not issue another model revision.",
+    RevisionCode.TOO_MANY_LABELS: "Do not exceed the configured maximum labels per item.",
+    RevisionCode.NO_PROGRESS: "Terminal evaluator signal; never send it back to the model.",
 }
 
 
@@ -36,54 +30,26 @@ def revision_instructions(codes: list[RevisionCode]) -> list[str]:
     return [REVISION_INSTRUCTIONS[code] for code in codes]
 
 
-def evaluate_analysis(
+def evaluate_judgment(
     *,
-    analysis: ModelAnalysis,
-    result: ModerationResult,
-    policy: PolicyConfig,
+    analysis: JudgeAnalysis,
+    assessment: LabelAssessment,
     loop_config: LoopConfig,
     iteration: int,
-    prior_analysis: ModelAnalysis | None,
+    prior_analysis: JudgeAnalysis | None,
     evaluated_at: str,
 ) -> LoopEvaluationRecord:
-    """Choose ACCEPT, REVISE, or HUMAN_REVIEW without another model call."""
-
-    if result.decision is not Decision.REVIEW:
+    if assessment.accepted:
         return LoopEvaluationRecord(
             action=LoopAction.ACCEPT,
-            reason="deterministic policy gate accepted the model analysis",
+            reason="deterministic ensemble gate accepted the judge output",
             evaluated_at=evaluated_at,
         )
 
-    category_values = set(analysis.categories)
-    prohibited = set(policy.prohibited_categories)
-    matched_prohibited = category_values.intersection(prohibited)
-    conflicting_non_prohibited = category_values.intersection({Category.SAFE, Category.OTHER})
-    codes: list[RevisionCode] = []
-
-    if analysis.decision in {Decision.PASS, Decision.FAIL}:
-        if matched_prohibited and conflicting_non_prohibited:
-            codes.append(RevisionCode.DECISION_CATEGORY_CONFLICT)
-        elif analysis.decision is Decision.PASS and matched_prohibited:
-            codes.append(RevisionCode.DECISION_CATEGORY_CONFLICT)
-
-    if (
-        analysis.decision is Decision.FAIL
-        and analysis.confidence >= policy.fail_confidence_threshold
-    ):
-        if not matched_prohibited:
-            codes.append(RevisionCode.FAIL_WITHOUT_PROHIBITED_CATEGORY)
-        elif (
-            policy.require_evidence_for_fail
-            and not result.verified_evidence
-            and RevisionCode.DECISION_CATEGORY_CONFLICT not in codes
-        ):
-            codes.append(RevisionCode.UNVERIFIED_EVIDENCE)
-
-    if not codes:
+    if not assessment.consensus_available or not assessment.codes:
         return LoopEvaluationRecord(
             action=LoopAction.HUMAN_REVIEW,
-            reason="uncertainty is semantic rather than mechanically correctable",
+            reason=assessment.reason,
             evaluated_at=evaluated_at,
         )
 
@@ -91,33 +57,33 @@ def evaluate_analysis(
         return LoopEvaluationRecord(
             action=LoopAction.HUMAN_REVIEW,
             codes=[RevisionCode.NO_PROGRESS],
-            reason="revision produced no analysis change",
+            reason="judge revision produced no change",
             evaluated_at=evaluated_at,
         )
 
     if iteration < loop_config.max_revision_rounds:
         return LoopEvaluationRecord(
             action=LoopAction.REVISE,
-            codes=codes,
-            reason="deterministic evaluator found a correctable structural defect",
+            codes=assessment.codes,
+            reason="deterministic evaluator found a correctable judge defect",
             evaluated_at=evaluated_at,
         )
 
     return LoopEvaluationRecord(
         action=LoopAction.HUMAN_REVIEW,
-        codes=codes,
-        reason="correctable defect remains after the configured revision budget",
+        codes=assessment.codes,
+        reason="judge defect remains after the frozen revision budget",
         evaluated_at=evaluated_at,
         budget_exhausted=True,
     )
 
 
 def build_revision(
-    *, evaluation: LoopEvaluationRecord, analysis: ModelAnalysis, iteration: int
-) -> AnalysisRevision:
+    *, evaluation: LoopEvaluationRecord, analysis: JudgeAnalysis, iteration: int
+) -> JudgeRevision:
     if evaluation.action is not LoopAction.REVISE:
-        raise ValueError("only REVISE evaluations can create a revision request")
-    return AnalysisRevision(
+        raise ValueError("only REVISE evaluations can create judge revision")
+    return JudgeRevision(
         next_iteration=iteration + 1,
         codes=evaluation.codes,
         prior_analysis=analysis,

@@ -11,7 +11,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from harness_demo.errors import InputValidationError, validation_error_summary
-from harness_demo.models import BatchRequest, HumanReviewResponse, TextItem
+from harness_demo.models import BatchRequest, DataItem, HumanReviewResponse
 
 
 def _ensure_bounded_file(path: Path, max_bytes: int) -> None:
@@ -27,13 +27,13 @@ def load_batch(path: Path, *, max_bytes: int) -> BatchRequest:
     _ensure_bounded_file(path, max_bytes)
     try:
         if path.suffix.lower() == ".jsonl":
-            items: list[TextItem] = []
+            items: list[DataItem] = []
             with path.open("r", encoding="utf-8") as handle:
                 for line_number, line in enumerate(handle, start=1):
                     if not line.strip():
                         continue
                     try:
-                        items.append(TextItem.model_validate_json(line))
+                        items.append(DataItem.model_validate_json(line))
                     except (json.JSONDecodeError, ValidationError) as exc:
                         detail = (
                             validation_error_summary(exc)

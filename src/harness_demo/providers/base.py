@@ -1,16 +1,21 @@
-"""Model-provider boundary used by the graph runtime context."""
+"""Provider ports and the five-model ensemble runtime container."""
 
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from harness_demo.models import (
-    AnalysisRevision,
-    ModelAnalysis,
-    PolicyConfig,
+    AgentProviderSnapshot,
+    DataItem,
+    EnsembleSnapshot,
+    JudgeAnalysis,
+    JudgeRevision,
+    LabelerAnalysis,
+    LabelerRecord,
+    LabelingPolicy,
     ProviderSnapshot,
-    TextItem,
 )
 
 
@@ -19,18 +24,15 @@ def endpoint_digest(value: str) -> str:
 
 
 def provider_snapshot(provider: Any) -> ProviderSnapshot:
-    """Return a non-secret, stable execution identity for a provider instance."""
-
     factory = getattr(provider, "snapshot", None)
     if callable(factory):
         snapshot = ProviderSnapshot.model_validate(factory())
     else:
         provider_type = type(provider)
-        adapter = f"{provider_type.__module__}.{provider_type.__qualname__}"
         name = getattr(provider, "name", "")
         snapshot = ProviderSnapshot(
             name=name,
-            adapter=adapter,
+            adapter=f"{provider_type.__module__}.{provider_type.__qualname__}",
             model=name,
             endpoint_digest=endpoint_digest("custom-provider"),
             structured_output_method="custom",
@@ -41,19 +43,66 @@ def provider_snapshot(provider: Any) -> ProviderSnapshot:
     return snapshot
 
 
-class AnalysisProvider(Protocol):
+class LabelerProvider(Protocol):
     name: str
 
-    def snapshot(self) -> ProviderSnapshot:
-        """Return non-secret model, endpoint, schema method, and prompt provenance."""
-        ...
+    def snapshot(self) -> ProviderSnapshot: ...
 
-    async def analyze(
+    async def label(
+        self, item: DataItem, policy: LabelingPolicy, *, agent_id: str
+    ) -> LabelerAnalysis: ...
+
+
+class JudgeProvider(Protocol):
+    name: str
+
+    def snapshot(self) -> ProviderSnapshot: ...
+
+    async def judge(
         self,
-        item: TextItem,
-        policy: PolicyConfig,
+        item: DataItem,
+        policy: LabelingPolicy,
+        candidates: list[LabelerRecord],
         *,
-        revision: AnalysisRevision | None = None,
-    ) -> ModelAnalysis:
-        """Return validated structured analysis for one text item."""
-        ...
+        revision: JudgeRevision | None = None,
+    ) -> JudgeAnalysis: ...
+
+
+@dataclass(frozen=True, slots=True)
+class NamedLabeler:
+    agent_id: str
+    provider: LabelerProvider
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderEnsemble:
+    labelers: tuple[NamedLabeler, NamedLabeler, NamedLabeler, NamedLabeler]
+    judge_agent_id: str
+    judge: JudgeProvider
+
+    def __post_init__(self) -> None:
+        if len({entry.agent_id for entry in self.labelers}) != 4:
+            raise ValueError("ensemble requires four unique labeler agent_ids")
+        if self.judge_agent_id in {entry.agent_id for entry in self.labelers}:
+            raise ValueError("judge agent_id must differ from labeler agent_ids")
+
+    def labeler(self, agent_id: str) -> LabelerProvider:
+        for entry in self.labelers:
+            if entry.agent_id == agent_id:
+                return entry.provider
+        raise KeyError(f"unknown labeler agent_id: {agent_id}")
+
+    def snapshot(self) -> EnsembleSnapshot:
+        return EnsembleSnapshot(
+            labelers=[
+                AgentProviderSnapshot(
+                    agent_id=entry.agent_id,
+                    provider=provider_snapshot(entry.provider),
+                )
+                for entry in self.labelers
+            ],
+            judge=AgentProviderSnapshot(
+                agent_id=self.judge_agent_id,
+                provider=provider_snapshot(self.judge),
+            ),
+        )
